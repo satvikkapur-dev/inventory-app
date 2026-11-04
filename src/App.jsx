@@ -335,6 +335,143 @@ function buildItemsReportHTML(items, brandLabel, filterLabel, canViewCosting) {
 </html>`;
 }
 
+// One-click printable report for a single item — current stock, its lot
+// breakdown (raw material) or batch breakdown (finished good) if it has
+// one, and the full movement history. The live item card only shows a
+// trimmed/no history view for a cleaner day-to-day read; this report is
+// where the complete audit trail lives on demand.
+function buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canViewCosting) {
+  const low = item.qty <= item.threshold;
+  const avg = canViewCosting ? avgCostOf(item) : 0;
+
+  const lotRows = (lotBreakdown || [])
+    .map((l) => {
+      const usedLines = l.usedByBatch.length > 0
+        ? l.usedByBatch.map((u) => `Batch ${u.batchNumber} — ${fmtQty(u.qty)}${item.unit}`).join("<br/>")
+        : "–";
+      return `
+        <tr>
+          <td>Lot ${l.lotNumber}</td>
+          <td>${fmtDate(l.date)}</td>
+          <td class="num">₹${l.price}/${item.unit}</td>
+          <td>${usedLines}</td>
+          <td class="num ${l.qty <= 0 ? "" : "pass"}">${fmtQty(l.qty)}${item.unit}${l.qty <= 0 ? " (fully used)" : ""}</td>
+        </tr>`;
+    })
+    .join("");
+
+  const batchRows = (itemBatches || [])
+    .map((b) => {
+      const soldLines = b.taggedSales.length > 0
+        ? b.taggedSales.map((s) => `${s.customerName}${s.type === "sample" ? " (sample)" : ""} — ${fmtQty(s.qty)}${s.unit}`).join("<br/>")
+        : "–";
+      return `
+        <tr>
+          <td>Batch ${b.batchNumber}${b.runs > 1 ? ` (${b.runs} runs)` : ""}</td>
+          <td>${b.date}</td>
+          <td class="num">${fmtQty(b.outputQty)}${b.outputUnit}</td>
+          <td>${soldLines}</td>
+          <td class="num">${fmtQty(b.remaining)}${b.outputUnit}</td>
+        </tr>`;
+    })
+    .join("");
+
+  const historyRows = (item.history || [])
+    .map((h) => `
+      <tr>
+        <td>${fmtDate(h.date)}</td>
+        <td>${h.note || h.type}</td>
+        <td class="num">${h.type === "out" ? "−" : h.type === "in" ? "+" : ""}${fmtQty(h.qty)}${item.unit}</td>
+        <td class="num">${h.balance != null ? `${fmtQty(h.balance)}${item.unit}` : "–"}</td>
+        <td>${h.by || "–"}${canViewCosting && h.priceNote ? ` · ${h.priceNote}` : ""}</td>
+      </tr>`)
+    .join("");
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Item Report — ${item.name}</title>
+<style>
+  @page { margin: 24mm 18mm; }
+  * { box-sizing: border-box; }
+  body { font-family: Georgia, 'Times New Roman', serif; color: #1a1a1a; margin: 0; padding: 40px; }
+  .logo { height: 72px; display: block; margin-bottom: 10px; }
+  .tagline { font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; color: #155830; letter-spacing: 1.5px; margin-bottom: 14px; }
+  .doc-title { font-family: Arial, sans-serif; font-size: 15px; font-weight: 700; letter-spacing: 2px; text-align: center; margin: 24px 0 4px; text-transform: uppercase; color: #155830; }
+  .doc-sub { font-family: Arial, sans-serif; font-size: 13px; text-align: center; color: #555; margin-bottom: 28px; }
+  .rule { border: none; border-top: 2px solid #155830; margin: 0 0 20px; }
+  .section-title { font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #155830; margin: 28px 0 10px; }
+  .meta { width: 100%; border-collapse: collapse; margin-bottom: 8px; font-family: Arial, sans-serif; font-size: 12px; }
+  .meta td { padding: 6px 0; }
+  .meta td.label { color: #888; width: 160px; text-transform: uppercase; letter-spacing: 0.5px; font-size: 10px; }
+  .meta td.value { font-weight: 600; color: #1a1a1a; }
+  table.results { width: 100%; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 11px; margin-bottom: 8px; }
+  table.results th { text-align: left; background: #F3F5F4; padding: 8px 10px; font-size: 9px; text-transform: uppercase; letter-spacing: 0.5px; color: #555; border-bottom: 2px solid #155830; }
+  table.results td { padding: 8px 10px; border-bottom: 1px solid #e5e5e5; vertical-align: top; }
+  table.results td.num { font-family: 'Courier New', monospace; }
+  table.results td.num.pass { color: #2E9E5B; }
+  .status { font-weight: 700; letter-spacing: 0.5px; font-size: 11px; }
+  .status.pass { color: #2E9E5B; }
+  .status.fail { color: #D1453B; }
+  .footer { margin-top: 40px; font-family: Arial, sans-serif; font-size: 10px; color: #999; display: flex; justify-content: space-between; border-top: 1px solid #eee; padding-top: 14px; }
+  .disclaimer { margin-top: 28px; font-family: Arial, sans-serif; font-size: 10px; color: #999; text-align: center; font-style: italic; }
+  .print-bar { text-align: center; margin-bottom: 24px; }
+  .print-bar button { font-family: Arial, sans-serif; background: #155830; color: #fff; border: none; padding: 10px 22px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+  @media print { .print-bar { display: none; } body { padding: 0; } }
+</style>
+</head>
+<body>
+  <div class="print-bar"><button onclick="window.print()">Print / Save as PDF</button></div>
+
+  <img class="logo" src="${window.location.origin}/logo-urbnfettch.png" alt="URBNFETTCH — a unit of Sanil Chemicals" />
+  <div class="tagline">${brandLabel.toUpperCase()}</div>
+
+  <hr class="rule" />
+
+  <div class="doc-title">Item Report</div>
+  <div class="doc-sub">${item.name}</div>
+
+  <table class="meta">
+    <tr><td class="label">Category</td><td class="value">${item.category}</td></tr>
+    <tr><td class="label">Current Stock</td><td class="value">${fmtQty(item.qty)}${item.unit}</td></tr>
+    <tr><td class="label">Reorder Point</td><td class="value">${item.threshold}${item.unit}</td></tr>
+    <tr><td class="label">Status</td><td class="value"><span class="status ${low ? "fail" : "pass"}">${low ? "LOW STOCK" : "OK"}</span></td></tr>
+    ${item.supplier?.name ? `<tr><td class="label">Supplier</td><td class="value">${item.supplier.name}${item.supplier.contact ? ` (${item.supplier.contact})` : ""}</td></tr>` : ""}
+    ${canViewCosting && avg > 0 ? `<tr><td class="label">Avg Cost</td><td class="value">₹${avg.toFixed(2)}/${item.unit}</td></tr>` : ""}
+    ${item.shared ? `<tr><td class="label">Shared</td><td class="value">Yes — stock pooled across all divisions</td></tr>` : ""}
+  </table>
+
+  ${lotRows ? `
+  <div class="section-title">Lot-wise Breakdown</div>
+  <table class="results">
+    <thead><tr><th>Lot</th><th>Date</th><th>Price</th><th>Used In</th><th>Remaining</th></tr></thead>
+    <tbody>${lotRows}</tbody>
+  </table>` : ""}
+
+  ${batchRows ? `
+  <div class="section-title">Production Batches</div>
+  <table class="results">
+    <thead><tr><th>Batch</th><th>Date</th><th>Produced</th><th>Sold / Sampled To</th><th>Remaining (est.)</th></tr></thead>
+    <tbody>${batchRows}</tbody>
+  </table>` : ""}
+
+  <div class="section-title">Movement History</div>
+  <table class="results">
+    <thead><tr><th>Date</th><th>Note</th><th>Qty</th><th>Balance</th><th>By</th></tr></thead>
+    <tbody>${historyRows || `<tr><td colspan="5" style="text-align:center;color:#999;padding:16px;">No movements yet.</td></tr>`}</tbody>
+  </table>
+
+  <div class="disclaimer">This is a system-generated report and does not require a signature.</div>
+
+  <div class="footer">
+    <span>Generated ${fmtDate(new Date().toISOString())}</span>
+    <span>System-generated report — URBNFETTCH ERP System</span>
+  </div>
+</body>
+</html>`;
+}
+
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
 }
@@ -1266,7 +1403,6 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
   const [editing, setEditing] = useState(false);
   const [renamingName, setRenamingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(item.name);
-  const [showAllHistory, setShowAllHistory] = useState(false);
   const [showAllBatches, setShowAllBatches] = useState(false);
   const low = item.qty <= item.threshold;
   const pct = item.threshold > 0 ? Math.min(100, (item.qty / (item.threshold * 2)) * 100) : 100;
@@ -1578,23 +1714,17 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
             </div>
           )}
 
-          <div className="mt-3">
-            <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-1">History</div>
-            {item.history.length === 0 ? (
-              <div className="text-xs text-zinc-400 py-1">No movements yet.</div>
-            ) : (
-              <>
-                {(showAllHistory ? item.history : item.history.slice(0, 8)).map((h) => (
-                  <MovementRow key={h.id} h={h} canViewCosting={canViewCosting} unit={item.unit} />
-                ))}
-                {item.history.length > 8 && (
-                  <button onClick={() => setShowAllHistory(!showAllHistory)} className="mt-1 text-[11px]" style={{ color: accent }}>
-                    {showAllHistory ? "Show less" : `Show all ${item.history.length} entries`}
-                  </button>
-                )}
-              </>
-            )}
-          </div>
+          <button
+            onClick={() => {
+              const win = window.open("", "_blank");
+              if (!win) return;
+              win.document.write(buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canViewCosting));
+              win.document.close();
+            }}
+            className="mt-3 flex items-center gap-1.5 text-xs text-zinc-500"
+          >
+            <Download size={12} /> Download report
+          </button>
 
           {!renamingName ? (
             <button
