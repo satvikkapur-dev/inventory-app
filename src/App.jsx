@@ -64,7 +64,7 @@ const USERS = [
   { name: "SCPL", pin: "8941", role: "staff", canViewCosting: true },
   { name: "Vijay", pin: "2314", role: "staff", canViewCosting: false },
   { name: "Jyoti", pin: "3214", role: "staff", canViewCosting: false },
-  { name: "Angad", pin: "4512", role: "staff", canViewCosting: false, canEnterPrice: true, canLogSamples: true, canEditProduction: true, canIssueSample: true, canBackupData: true },
+  { name: "Angad", pin: "4512", role: "staff", canViewCosting: false, canEnterPrice: true, canLogSamples: true, canEditProduction: true, canIssueSample: true, canBackupData: true, canEditSales: true },
   { name: "Mohit", pin: "4213", role: "lab", canViewCosting: false },
   { name: "Kishore", pin: "9876", role: "homecare_orders", canViewCosting: false },
 ];
@@ -348,10 +348,15 @@ function avgCostOf(item) {
   return item.costPerUnit || 0;
 }
 
+// FIFO-consumes qtyNeeded from lots. Lots are never dropped from the
+// array once exhausted (qty just reaches 0) — a lot is a permanent
+// record of a purchase, not just "whatever stock is left", so it stays
+// visible (and keeps its consumption breakdown) after it's used up.
 function consumeLotsFIFO(lots, qtyNeeded) {
   let remaining = qtyNeeded;
   let cost = 0;
   const newLots = [];
+  const breakdown = []; // [{ lotId, qty }] — exactly what was drawn from each lot, FIFO order
   for (const lot of lots) {
     if (remaining <= 0) {
       newLots.push(lot);
@@ -359,25 +364,29 @@ function consumeLotsFIFO(lots, qtyNeeded) {
     }
     if (lot.qty <= remaining) {
       cost += lot.qty * lot.price;
+      breakdown.push({ lotId: lot.id, qty: lot.qty });
       remaining -= lot.qty;
+      newLots.push({ ...lot, qty: 0 });
     } else {
       cost += remaining * lot.price;
+      breakdown.push({ lotId: lot.id, qty: remaining });
       newLots.push({ ...lot, qty: round2(lot.qty - remaining) });
       remaining = 0;
     }
   }
-  return { cost, remainingLots: newLots, shortfall: round2(Math.max(0, remaining)) };
+  return { cost, remainingLots: newLots, shortfall: round2(Math.max(0, remaining)), breakdown };
 }
 
 function consumeMaterial(item, qtyNeeded) {
   if (item.lots && item.lots.length > 0) {
-    const { cost, remainingLots, shortfall } = consumeLotsFIFO(item.lots, qtyNeeded);
+    const { cost, remainingLots, shortfall, breakdown } = consumeLotsFIFO(item.lots, qtyNeeded);
     const consumedQty = qtyNeeded - shortfall;
     return {
       cost,
       newQty: round2(Math.max(0, item.qty - consumedQty)),
       newLots: remainingLots,
       unitCostUsed: consumedQty > 0 ? cost / consumedQty : 0,
+      lotsUsed: breakdown,
     };
   }
   const cpu = item.costPerUnit || 0;
@@ -386,6 +395,7 @@ function consumeMaterial(item, qtyNeeded) {
     newQty: round2(Math.max(0, item.qty - qtyNeeded)),
     newLots: item.lots || [],
     unitCostUsed: cpu,
+    lotsUsed: [],
   };
 }
 
@@ -422,6 +432,34 @@ function addStockInLot(item, qty, price) {
   return { qty: newQty, lots };
 }
 
+// Undoes a FIFO consumption exactly, by restoring qty to the specific lots
+// it came from (lotsUsed, as recorded by consumeMaterial at the time) —
+// rather than lumping the whole reversed quantity into one new blended-cost
+// lot. Falls back to the old blended-lot behavior when there's nothing
+// precise to restore: lotsUsed is empty/missing (batches logged before this
+// tracking existed, or a non-lot-tracked item/container), or a lot it
+// references was since deleted via Edit item.
+function restoreLotsExact(item, qty, unitCostUsed, lotsUsed) {
+  if (!lotsUsed || lotsUsed.length === 0 || !item.lots || item.lots.length === 0) {
+    return addStockInLot(item, qty, unitCostUsed || "");
+  }
+  let matchedQty = 0;
+  const lots = item.lots.map((l) => {
+    const used = lotsUsed.find((u) => u.lotId === l.id);
+    if (!used) return l;
+    matchedQty = round2(matchedQty + used.qty);
+    return { ...l, qty: round2(l.qty + used.qty) };
+  });
+  const leftover = round2(qty - matchedQty);
+  if (leftover > 0) {
+    // Some of what was consumed came from a lot that no longer exists —
+    // restore that part as its own lot rather than dropping it.
+    const { qty: bumpedQty, lots: bumpedLots } = addStockInLot({ ...item, lots }, leftover, unitCostUsed || "");
+    return { qty: bumpedQty, lots: bumpedLots };
+  }
+  return { qty: round2(lots.reduce((s, l) => s + l.qty, 0)), lots };
+}
+
 // Labor/overhead for a batch, either as a percentage of its material cost
 // or a flat ₹/kg of output — whichever the batch was logged with. Batches
 // from before this was configurable have neither field set, so they fall
@@ -454,9 +492,9 @@ function applyBatchStock(batch, items, sharedItems, actorName, editTag) {
     if (!list || idx < 0) continue;
 
     const original = list[idx];
-    const { cost, newQty, newLots, unitCostUsed } = consumeMaterial(original, m.qty);
+    const { cost, newQty, newLots, unitCostUsed, lotsUsed } = consumeMaterial(original, m.qty);
     materialCost += cost;
-    finalMaterials.push({ ...m, unitCostUsed });
+    finalMaterials.push({ ...m, unitCostUsed, lotsUsed });
 
     const updatedItem = {
       ...original,
@@ -558,7 +596,7 @@ function reverseBatchStock(batch, items, sharedItems, actorName, editTag) {
   let nextItems = [...items];
   let nextSharedItems = [...sharedItems];
 
-  const restoreConsumed = (itemId, qty, unitCostUsed) => {
+  const restoreConsumed = (itemId, qty, unitCostUsed, lotsUsed) => {
     const inBrandIdx = nextItems.findIndex((i) => i.id === itemId);
     const inSharedIdx = nextSharedItems.findIndex((i) => i.id === itemId);
     const list = inBrandIdx >= 0 ? nextItems : inSharedIdx >= 0 ? nextSharedItems : null;
@@ -566,7 +604,7 @@ function reverseBatchStock(batch, items, sharedItems, actorName, editTag) {
     if (!list || idx < 0) return;
 
     const original = list[idx];
-    const { qty: newQty, lots: newLots } = addStockInLot(original, qty, unitCostUsed || "");
+    const { qty: newQty, lots: newLots } = restoreLotsExact(original, qty, unitCostUsed, lotsUsed);
     const updated = {
       ...original,
       qty: newQty,
@@ -580,8 +618,8 @@ function reverseBatchStock(batch, items, sharedItems, actorName, editTag) {
     else nextSharedItems[idx] = updated;
   };
 
-  (batch.materials || []).forEach((m) => restoreConsumed(m.itemId, m.qty, m.unitCostUsed));
-  if (batch.containerUsed) restoreConsumed(batch.containerUsed.itemId, batch.containerUsed.unitsUsed, batch.containerUsed.unitCostUsed);
+  (batch.materials || []).forEach((m) => restoreConsumed(m.itemId, m.qty, m.unitCostUsed, m.lotsUsed));
+  if (batch.containerUsed) restoreConsumed(batch.containerUsed.itemId, batch.containerUsed.unitsUsed, batch.containerUsed.unitCostUsed, null);
 
   const fgIdx = nextItems.findIndex(
     (i) => i.category === "Finished good" && normName(i.name) === normName(batch.productName)
@@ -1147,8 +1185,12 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
           <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-1.5">
             Lots (oldest at top — consumed first) · Total: {lots.reduce((s, l) => s + Number(l.qty || 0), 0)}{unit}
           </div>
+          {/* Exhausted (qty 0) lots stay in the saved data for the lot
+              breakdown on the item card, but are hidden here so editing
+              stock doesn't mean scrolling past every used-up lot ever
+              logged. */}
           <div className="space-y-1.5">
-            {lots.map((l) => (
+            {lots.filter((l) => Number(l.qty) > 0).map((l) => (
               <div key={l.id} className="flex gap-2 items-center">
                 <input
                   type="number" value={l.qty}
@@ -1165,7 +1207,7 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
                 </button>
               </div>
             ))}
-            {lots.length === 0 && (
+            {lots.filter((l) => Number(l.qty) > 0).length === 0 && (
               <p className="text-xs text-zinc-500">No lots set up yet — add your current stock below, oldest first.</p>
             )}
           </div>
@@ -1230,6 +1272,34 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
   const pct = item.threshold > 0 ? Math.min(100, (item.qty / (item.threshold * 2)) * 100) : 100;
   const isRawWithLots = item.category === "Raw material" && item.lots && item.lots.length > 0;
   const isFinishedGood = item.category === "Finished good";
+  const [showAllLots, setShowAllLots] = useState(false);
+  // Lots are never deleted once exhausted (see consumeLotsFIFO), so the
+  // "N lots" badge and the default collapsed view only count/show ones
+  // that still have stock left — an item used for years shouldn't read
+  // as "47 lots" when 45 of them are long since used up.
+  const activeLotCount = isRawWithLots ? item.lots.filter((l) => l.qty > 0).length : 0;
+
+  // Per lot, which batches drew from it and how much, plus what's left.
+  // Built from the batches that currently exist, so a deleted/edited batch
+  // simply isn't counted anymore — no separate "reversed" bookkeeping needed.
+  const lotBreakdown = useMemo(() => {
+    if (!isRawWithLots) return [];
+    return item.lots.map((lot, idx) => {
+      const usedByBatch = new Map();
+      (batches || []).forEach((b) => {
+        (b.materials || []).forEach((m) => {
+          if (m.itemId !== item.id || !m.lotsUsed) return;
+          const hit = m.lotsUsed.find((u) => u.lotId === lot.id);
+          if (hit) usedByBatch.set(b.batchNumber, round2((usedByBatch.get(b.batchNumber) || 0) + hit.qty));
+        });
+      });
+      return {
+        ...lot,
+        lotNumber: idx + 1,
+        usedByBatch: Array.from(usedByBatch.entries()).map(([batchNumber, qty]) => ({ batchNumber, qty })),
+      };
+    });
+  }, [item.lots, item.id, batches, isRawWithLots]);
 
   // For a finished good, reconstructs — per production batch that made it —
   // how big that batch was and, from sales/sample-issues that logged the
@@ -1343,7 +1413,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
             )}
             {canViewCosting && avg > 0 && (
               <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full shrink-0" style={{ background: "#15583014", color: DARK_GREEN }}>
-                ₹{avg.toFixed(2)}/{item.unit}{isRawWithLots ? ` · ${item.lots.length} lot${item.lots.length > 1 ? "s" : ""}` : ""}
+                ₹{avg.toFixed(2)}/{item.unit}{isRawWithLots ? ` · ${activeLotCount} lot${activeLotCount !== 1 ? "s" : ""}` : ""}
               </span>
             )}
           </div>
@@ -1370,19 +1440,51 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
             </div>
           )}
 
-          {canViewCosting && isRawWithLots && (
-            <div className="mt-3 rounded-lg px-3 py-2" style={{ background: "#F7F8F7" }}>
-              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-zinc-400 mb-1.5"><Layers size={11} /> Lots (oldest first)</div>
-              <div className="space-y-1">
-                {item.lots.map((l) => (
-                  <div key={l.id} className="flex justify-between text-xs text-zinc-600">
-                    <span>{fmtQty(l.qty)}{item.unit}</span>
-                    <span className="mono-font">₹{l.price}/{item.unit}</span>
-                  </div>
-                ))}
+          {canViewCosting && isRawWithLots && (() => {
+            const usedUpCount = lotBreakdown.filter((l) => l.qty <= 0).length;
+            const visibleLots = showAllLots ? lotBreakdown : lotBreakdown.filter((l) => l.qty > 0);
+            return (
+              <div className="mt-3 rounded-lg px-3 py-2" style={{ background: "#F7F8F7" }}>
+                <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-zinc-400 mb-1.5"><Layers size={11} /> Lots (oldest first)</div>
+                {visibleLots.length === 0 && (
+                  <p className="text-xs text-zinc-400">No stock left in any lot.</p>
+                )}
+                <div className="space-y-2.5">
+                  {visibleLots.map((l) => (
+                    <div key={l.id} className="text-xs">
+                      <div className="flex justify-between items-baseline">
+                        <span className="font-medium text-zinc-800">Lot {l.lotNumber}</span>
+                        <span className="text-[10px] text-zinc-400">{fmtDate(l.date)}</span>
+                      </div>
+                      <div className="flex justify-between text-zinc-500 mt-0.5">
+                        <span>Price</span><span className="mono-font">₹{l.price}/{item.unit}</span>
+                      </div>
+                      {l.usedByBatch.length > 0 ? (
+                        <div className="mt-1 space-y-0.5 pl-2" style={{ borderLeft: "2px solid #00000010" }}>
+                          {l.usedByBatch.map((u) => (
+                            <div key={u.batchNumber} className="flex justify-between text-[11px] text-zinc-500">
+                              <span>→ Batch {u.batchNumber}</span>
+                              <span className="mono-font">{fmtQty(u.qty)}{item.unit}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-zinc-400 mt-0.5 pl-2">Not used in any batch yet</div>
+                      )}
+                      <div className="flex justify-between font-medium mt-0.5 pt-0.5" style={{ borderTop: "1px solid #00000010", color: l.qty > 0 ? "#2E9E5B" : "#8A8F98" }}>
+                        <span>{l.qty > 0 ? "Remaining" : "Fully used"}</span><span className="mono-font">{fmtQty(l.qty)}{item.unit}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {usedUpCount > 0 && (
+                  <button onClick={() => setShowAllLots(!showAllLots)} className="mt-2 text-[11px]" style={{ color: accent }}>
+                    {showAllLots ? "Hide used-up lots" : `Show ${usedUpCount} used-up lot${usedUpCount !== 1 ? "s" : ""} too`}
+                  </button>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {isFinishedGood && itemBatches.length > 0 && (
             <div className="mt-3 rounded-lg px-3 py-2" style={{ background: "#F7F8F7" }}>
@@ -2195,7 +2297,7 @@ function SampleIssueForm({ accent, name, finishedGoods, batches, editingSale, on
   );
 }
 
-function SalesCard({ sale, accent, isBoss, onEdit, onDelete }) {
+function SalesCard({ sale, accent, isBoss, canEditSales, onEdit, onDelete }) {
   const [open, setOpen] = useState(false);
   const isSample = sale.type === "sample";
   return (
@@ -2234,7 +2336,7 @@ function SalesCard({ sale, accent, isBoss, onEdit, onDelete }) {
             {sale.editedBy && ` · edited by ${sale.editedBy} · ${fmtDate(sale.editedAt)}`}
           </div>
           <div className="mt-3 flex items-center gap-4">
-            {isBoss && (
+            {(isBoss || canEditSales) && (
               <button onClick={() => onEdit(sale)} className="flex items-center gap-1.5 text-xs text-zinc-500">
                 <Pencil size={12} /> Edit
               </button>
@@ -3696,6 +3798,7 @@ function AuthenticatedApp() {
   const canViewCosting = !!session?.canViewCosting;
   const canEnterPrice = canViewCosting || !!session?.canEnterPrice;
   const canEditProduction = isBoss || !!session?.canEditProduction;
+  const canEditSales = isBoss || !!session?.canEditSales;
   const canIssueSample = isBoss || !!session?.canIssueSample;
   const canBackupData = isBoss || !!session?.canBackupData;
   const isLabOnly = session?.role === "lab";
@@ -3739,7 +3842,7 @@ function AuthenticatedApp() {
   }, [session]);
 
   const handleLogin = (user) => {
-    saveSession({ name: user.name, role: user.role, canViewCosting: !!user.canViewCosting, canEnterPrice: !!user.canEnterPrice, canLogSamples: !!user.canLogSamples, canEditProduction: !!user.canEditProduction, canIssueSample: !!user.canIssueSample, canBackupData: !!user.canBackupData });
+    saveSession({ name: user.name, role: user.role, canViewCosting: !!user.canViewCosting, canEnterPrice: !!user.canEnterPrice, canLogSamples: !!user.canLogSamples, canEditProduction: !!user.canEditProduction, canIssueSample: !!user.canIssueSample, canBackupData: !!user.canBackupData, canEditSales: !!user.canEditSales });
     record(user.name, user.role);
   };
 
@@ -3964,7 +4067,7 @@ function AuthenticatedApp() {
   // used for editing a production batch, since the stock math is the same
   // shape (and finished goods aren't lot-tracked, so no FIFO complexity).
   const updateSale = (editedSale) => {
-    if (!isBoss) return;
+    if (!isBoss && !canEditSales) return;
     const original = sales.find((s) => s.id === editedSale.id);
     if (!original) return;
 
@@ -4390,7 +4493,7 @@ function AuthenticatedApp() {
             )}
             <div className="space-y-2">
               {sales.map((sale) => (
-                <SalesCard key={sale.id} sale={sale} accent={meta.accent} isBoss={isBoss} onEdit={(s) => { setEditingSale(s); setShowSalesForm(false); setShowSampleIssueForm(false); }} onDelete={deleteSale} />
+                <SalesCard key={sale.id} sale={sale} accent={meta.accent} isBoss={isBoss} canEditSales={canEditSales} onEdit={(s) => { setEditingSale(s); setShowSalesForm(false); setShowSampleIssueForm(false); }} onDelete={deleteSale} />
               ))}
             </div>
           </>
