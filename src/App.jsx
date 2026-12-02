@@ -7,7 +7,7 @@ import {
   Truck, Clock, ArrowDownCircle, ArrowUpCircle, RotateCcw, User, History as HistoryIcon,
   Shield, LogIn, Pencil, Factory, UploadCloud, Layers, ShoppingCart, LayoutDashboard, TrendingUp,
   FlaskConical, CheckCircle2, XCircle, Download, ClipboardList, CalendarClock,
-  Inbox, MinusCircle, MessageCircle, Send, Bot,
+  Inbox, MinusCircle, MessageCircle, Send, Bot, Calculator,
 } from "lucide-react";
 import {
   ResponsiveContainer, LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -2113,6 +2113,216 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
   );
 }
 
+// A pure what-if calculator for trying a new formula's cost — same costing
+// math as a real production batch (material cost at current average lot
+// price, labor/overhead, packaging, GST), but it never touches stock,
+// lots, or logs anything. Nothing here is saved; closing or navigating
+// away loses the trial, by design.
+function CostCalculator({ accent, rawMaterials, containers }) {
+  const [outputQty, setOutputQty] = useState("");
+  const [outputTouched, setOutputTouched] = useState(false);
+  const [outputUnit, setOutputUnit] = useState("kg");
+  const [containerId, setContainerId] = useState("");
+  const [overheadMode, setOverheadMode] = useState("percent");
+  const [overheadValue, setOverheadValue] = useState(String(DEFAULT_OVERHEAD_PERCENT));
+  const [rows, setRows] = useState([{ id: uid(), itemId: "", qty: "" }]);
+
+  const addRow = () => setRows([...rows, { id: uid(), itemId: "", qty: "" }]);
+  const removeRow = (id) => setRows(rows.filter((r) => r.id !== id));
+  const updateRow = (id, patch) => setRows(rows.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+
+  const reset = () => {
+    setOutputQty("");
+    setOutputTouched(false);
+    setOutputUnit("kg");
+    setContainerId("");
+    setOverheadMode("percent");
+    setOverheadValue(String(DEFAULT_OVERHEAD_PERCENT));
+    setRows([{ id: uid(), itemId: "", qty: "" }]);
+  };
+
+  const materialsTotal = round2(rows.reduce((s, r) => s + (Number(r.qty) || 0), 0));
+  useEffect(() => {
+    if (!outputTouched) setOutputQty(materialsTotal > 0 ? String(materialsTotal) : "");
+  }, [materialsTotal, outputTouched]);
+  const outputQtyChanged = (v) => {
+    setOutputQty(v);
+    setOutputTouched(v.trim() !== "");
+  };
+
+  const selectedContainer = containers.find((c) => c.id === containerId);
+  const outputQtyNum = Number(outputQty) || 0;
+  const unitsNeeded = selectedContainer && outputQtyNum ? Math.ceil(outputQtyNum / selectedContainer.capacityKg) : 0;
+
+  // Priced at each material's current weighted-average cost (avgCostOf) —
+  // not a FIFO simulation, since nothing is actually being consumed.
+  const materialLines = rows
+    .map((r) => {
+      const item = rawMaterials.find((m) => m.id === r.itemId);
+      const qty = Number(r.qty) || 0;
+      if (!item || qty <= 0) return null;
+      const unitCost = avgCostOf(item);
+      return { id: r.id, name: item.name, qty, unit: item.unit, unitCost, cost: round2(qty * unitCost) };
+    })
+    .filter(Boolean);
+
+  const materialCost = round2(materialLines.reduce((s, m) => s + m.cost, 0));
+  const laborCost = round2(computeLaborCost({ overheadMode, overheadValue: Number(overheadValue) || 0, outputQty: outputQtyNum }, materialCost));
+  const canCost = selectedContainer ? round2(unitsNeeded * avgCostOf(selectedContainer)) : 0;
+  const totalCost = round2(materialCost + laborCost + canCost);
+  const costPerUnit = outputQtyNum > 0 ? totalCost / outputQtyNum : 0;
+  const gstAmount = round2(totalCost * GST_RATE);
+  const costPerUnitWithGst = outputQtyNum > 0 ? (totalCost + gstAmount) / outputQtyNum : 0;
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded-xl p-3 flex items-start gap-2" style={{ background: "#3E8E8614", border: "1px solid #3E8E8630" }}>
+        <Calculator size={14} style={{ color: "#3E8E86" }} className="shrink-0 mt-0.5" />
+        <p className="text-xs text-zinc-600">
+          Trial only — this doesn't deduct stock, create a batch, or log anything. Try a formula, see the cost, and nothing changes unless you log it for real in Production.
+        </p>
+      </div>
+
+      <div className="rounded-xl p-4" style={{ background: "#F3F5F4", border: "1px solid #00000012" }}>
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <div className="flex gap-2">
+              <input placeholder="Output qty" type="number" value={outputQty} onChange={(e) => outputQtyChanged(e.target.value)} className={inputCls} />
+              <select value={outputUnit} onChange={(e) => setOutputUnit(e.target.value)} className={inputCls} style={{ maxWidth: "5.5rem" }}>
+                {UNITS.map((u) => <option key={u}>{u}</option>)}
+              </select>
+            </div>
+            {!outputTouched && materialsTotal > 0 && (
+              <p className="text-[10px] text-zinc-400 mt-1">Auto-calculated from materials total.</p>
+            )}
+          </div>
+          <div className="col-span-2">
+            <select value={containerId} onChange={(e) => setContainerId(e.target.value)} className={inputCls}>
+              <option value="">No container / not applicable</option>
+              {containers.map((c) => (
+                <option key={c.id} value={c.id}>{c.name} ({c.capacityKg}kg/unit · ₹{avgCostOf(c).toFixed(2)}/unit)</option>
+              ))}
+            </select>
+            {selectedContainer && outputQtyNum > 0 && (
+              <p className="text-[10px] text-zinc-500 mt-1">Would use {unitsNeeded} unit{unitsNeeded !== 1 ? "s" : ""} of {selectedContainer.name}.</p>
+            )}
+          </div>
+
+          <div className="col-span-2">
+            <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-1.5">Labor / overhead</div>
+            <div className="flex gap-2">
+              <div className="flex gap-1 shrink-0">
+                {[{ key: "percent", label: "% of material" }, { key: "perKg", label: `₹/${outputUnit}` }].map((o) => (
+                  <button
+                    key={o.key}
+                    onClick={() => {
+                      setOverheadMode(o.key);
+                      setOverheadValue(o.key === "percent" ? String(DEFAULT_OVERHEAD_PERCENT) : "");
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap"
+                    style={{
+                      background: overheadMode === o.key ? accent : "transparent",
+                      color: overheadMode === o.key ? "#ffffff" : "#6B7280",
+                      border: overheadMode === o.key ? "none" : "1px solid #00000014",
+                    }}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+              <input
+                placeholder={overheadMode === "perKg" ? `₹ per ${outputUnit}` : "%"}
+                type="number"
+                value={overheadValue}
+                onChange={(e) => setOverheadValue(e.target.value)}
+                className={inputCls + " flex-1"}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-3">
+          <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-1.5">Raw materials in this trial formula</div>
+          {rawMaterials.length === 0 && (
+            <p className="text-xs text-zinc-500 mb-2">No raw materials tracked yet for this brand — add some in the Items tab first.</p>
+          )}
+          <div className="space-y-2">
+            {rows.map((row) => {
+              const selected = rawMaterials.find((m) => m.id === row.itemId);
+              return (
+                <div key={row.id} className="flex gap-2">
+                  <select
+                    value={row.itemId}
+                    onChange={(e) => updateRow(row.id, { itemId: e.target.value })}
+                    className={inputCls + " flex-1"}
+                  >
+                    <option value="">Select material…</option>
+                    {rawMaterials.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name} (₹{avgCostOf(m).toFixed(2)}/{m.unit})</option>
+                    ))}
+                  </select>
+                  <input
+                    placeholder={selected ? selected.unit : "qty"}
+                    type="number"
+                    value={row.qty}
+                    onChange={(e) => updateRow(row.id, { qty: e.target.value })}
+                    className={inputCls}
+                    style={{ maxWidth: "5.5rem" }}
+                  />
+                  {rows.length > 1 && (
+                    <button onClick={() => removeRow(row.id)} aria-label="Remove row" className="shrink-0">
+                      <X size={16} className="text-zinc-400" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <button onClick={addRow} className="mt-2 text-xs flex items-center gap-1" style={{ color: accent }}>
+            <Plus size={12} /> Add material
+          </button>
+        </div>
+
+        <button onClick={reset} className="mt-4 text-xs flex items-center gap-1.5 text-zinc-500">
+          <RotateCcw size={12} /> Clear trial
+        </button>
+      </div>
+
+      <div className="rounded-xl p-4" style={{ background: "#FFFFFF", border: "1px solid #00000014" }}>
+        <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-2">Estimated cost</div>
+        {materialLines.length > 0 && (
+          <div className="space-y-1 mb-2 pb-2" style={{ borderBottom: "1px solid #00000010" }}>
+            {materialLines.map((m) => (
+              <div key={m.id} className="flex justify-between text-xs text-zinc-600">
+                <span>{m.name} · {fmtQty(m.qty)}{m.unit} @ ₹{m.unitCost.toFixed(2)}</span>
+                <span className="mono-font">₹{m.cost.toFixed(2)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="space-y-1 text-xs text-zinc-600">
+          <div className="flex justify-between"><span>Material cost</span><span className="mono-font">₹{materialCost.toFixed(2)}</span></div>
+          <div className="flex justify-between"><span>Labor / overhead</span><span className="mono-font">₹{laborCost.toFixed(2)}</span></div>
+          {canCost > 0 && <div className="flex justify-between"><span>Packaging</span><span className="mono-font">₹{canCost.toFixed(2)}</span></div>}
+          <div className="flex justify-between font-semibold text-zinc-800 pt-1" style={{ borderTop: "1px solid #00000010" }}>
+            <span>Total cost</span><span className="mono-font">₹{totalCost.toFixed(2)}</span>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-2 text-center mt-3 pt-3" style={{ borderTop: "1px solid #00000010" }}>
+          <div>
+            <div className="text-base font-bold" style={{ color: accent }}>₹{costPerUnit.toFixed(2)}</div>
+            <div className="text-[10px] text-zinc-500">Cost / {outputUnit}</div>
+          </div>
+          <div>
+            <div className="text-base font-bold text-zinc-700">₹{costPerUnitWithGst.toFixed(2)}</div>
+            <div className="text-[10px] text-zinc-500">Cost / {outputUnit} incl. GST (18%)</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ProductionCard({ batch, accent, isBoss, canViewCosting, canEditProduction, onDelete, onUpdateCosting, onEdit }) {
   const [open, setOpen] = useState(false);
   const [editingCosting, setEditingCosting] = useState(false);
@@ -3943,6 +4153,7 @@ function AuthenticatedApp() {
     items: { label: "Items", icon: Package },
     orders: { label: "Orders", icon: ClipboardList },
     production: { label: "Production", icon: Factory },
+    costing: { label: "Costing", icon: Calculator },
     sales: { label: "Sales", icon: ShoppingCart },
     lab: { label: canSeeLabTab ? "Lab" : "Samples", icon: canSeeLabTab ? FlaskConical : Inbox },
     history: { label: "History", icon: HistoryIcon },
@@ -3954,7 +4165,7 @@ function AuthenticatedApp() {
     ? [{ key: "orders", label: "Orders", icon: ClipboardList, tabs: ["orders"] }]
     : [
         ...(isBoss ? [{ key: "dashboard", label: "Dashboard", icon: LayoutDashboard, tabs: ["dashboard", "overview"] }] : []),
-        { key: "operations", label: "Operations", icon: Layers, tabs: ["orders", "items", "production"] },
+        { key: "operations", label: "Operations", icon: Layers, tabs: ["orders", "items", "production", ...(canViewCosting ? ["costing"] : [])] },
         { key: "sales", label: "Sales", icon: ShoppingCart, tabs: ["sales"] },
         ...(canSeeLabTab || samplesOnly ? [{ key: "lab", label: TAB_META.lab.label, icon: TAB_META.lab.icon, tabs: ["lab"] }] : []),
         { key: "records", label: "Records", icon: HistoryIcon, tabs: isBoss ? ["history", "logins"] : ["history"] },
@@ -4580,6 +4791,8 @@ function AuthenticatedApp() {
               ))}
             </div>
           </>
+        ) : tab === "costing" && canViewCosting ? (
+          <CostCalculator accent={meta.accent} rawMaterials={rawMaterials} containers={containers} />
         ) : tab === "sales" ? (
           <>
             {canIssueSample && (
