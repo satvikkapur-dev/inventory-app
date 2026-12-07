@@ -335,6 +335,118 @@ function buildItemsReportHTML(items, brandLabel, filterLabel, canViewCosting) {
 </html>`;
 }
 
+// Printable version of the Stock List view — one table per section
+// (each division, then Shared last) instead of the single flat table
+// buildItemsReportHTML produces, matching how the screen groups them.
+function buildStockListReportHTML(sections, filterLabel, canViewCosting) {
+  const totalItems = sections.reduce((n, s) => n + s.items.length, 0);
+  const totalLow = sections.reduce((n, s) => n + s.items.filter((i) => i.qty <= i.threshold).length, 0);
+
+  const sectionsHTML = sections
+    .map((s) => {
+      const rows = s.items
+        .map((i) => {
+          const low = i.qty <= i.threshold;
+          const avg = canViewCosting ? avgCostOf(i) : 0;
+          return `
+            <tr>
+              <td>${i.name}</td>
+              <td>${i.category}</td>
+              <td class="num">${fmtQty(i.qty)}${i.unit}</td>
+              <td class="num">${i.threshold}${i.unit}</td>
+              <td class="status ${low ? "fail" : "pass"}">${low ? "LOW STOCK" : "OK"}</td>
+              <td>${i.supplier?.name || "–"}</td>
+              ${canViewCosting ? `<td class="num">${avg > 0 ? `₹${avg.toFixed(2)}/${i.unit}` : "–"}</td>` : ""}
+            </tr>`;
+        })
+        .join("");
+      return `
+        <div class="section-title">${s.label} <span style="font-weight:400;color:#888;text-transform:none;letter-spacing:0;">(${s.items.length} item${s.items.length !== 1 ? "s" : ""})</span></div>
+        <table class="results">
+          <thead>
+            <tr>
+              <th>Item</th><th>Category</th><th>Qty</th><th>Reorder At</th><th>Status</th><th>Supplier</th>${canViewCosting ? "<th>Avg Cost</th>" : ""}
+            </tr>
+          </thead>
+          <tbody>
+            ${rows || `<tr><td colspan="${canViewCosting ? 7 : 6}" style="text-align:center;color:#999;padding:16px;">No items in this section for this filter.</td></tr>`}
+          </tbody>
+        </table>`;
+    })
+    .join("");
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Stock List — ${filterLabel}</title>
+<style>
+  @page { margin: 24mm 18mm; }
+  * { box-sizing: border-box; }
+  body { font-family: Georgia, 'Times New Roman', serif; color: #1a1a1a; margin: 0; padding: 40px; }
+  .logo { height: 110px; display: block; margin-bottom: 12px; }
+  .tagline { font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; color: #155830; letter-spacing: 1.5px; margin-bottom: 14px; }
+  .doc-title { font-family: Arial, sans-serif; font-size: 15px; font-weight: 700; letter-spacing: 2px; text-align: center; margin: 36px 0 4px; text-transform: uppercase; color: #155830; }
+  .doc-sub { font-family: Arial, sans-serif; font-size: 11px; text-align: center; color: #888; margin-bottom: 32px; letter-spacing: 1px; }
+  .rule { border: none; border-top: 2px solid #155830; margin: 0 0 24px; }
+  .meta { width: 100%; border-collapse: collapse; margin-bottom: 28px; font-family: Arial, sans-serif; font-size: 12px; }
+  .meta td { padding: 6px 0; }
+  .meta td.label { color: #888; width: 140px; text-transform: uppercase; letter-spacing: 0.5px; font-size: 10px; }
+  .meta td.value { font-weight: 600; color: #1a1a1a; }
+  .section-title { font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #155830; margin: 28px 0 10px; }
+  table.results { width: 100%; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 12px; margin-bottom: 8px; page-break-inside: auto; }
+  table.results tr { page-break-inside: avoid; }
+  table.results th { text-align: left; background: #F3F5F4; padding: 10px 12px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: #555; border-bottom: 2px solid #155830; }
+  table.results td { padding: 10px 12px; border-bottom: 1px solid #e5e5e5; }
+  table.results td.num { font-family: 'Courier New', monospace; }
+  table.results td.status { font-weight: 700; letter-spacing: 0.5px; font-size: 11px; }
+  table.results td.status.pass { color: #2E9E5B; }
+  table.results td.status.fail { color: #D1453B; }
+  .summary { display: flex; justify-content: center; gap: 48px; margin: 8px 0 20px; font-family: Arial, sans-serif; text-align: center; }
+  .summary .num { font-size: 24px; font-weight: 800; color: #155830; }
+  .summary .lbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: #888; margin-top: 2px; }
+  .summary .num.alert { color: #D1453B; }
+  .footer { margin-top: 40px; font-family: Arial, sans-serif; font-size: 10px; color: #999; display: flex; justify-content: space-between; border-top: 1px solid #eee; padding-top: 14px; }
+  .disclaimer { margin-top: 28px; font-family: Arial, sans-serif; font-size: 10px; color: #999; text-align: center; font-style: italic; }
+  .print-bar { text-align: center; margin-bottom: 24px; }
+  .print-bar button { font-family: Arial, sans-serif; background: #155830; color: #fff; border: none; padding: 10px 22px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+  @media print { .print-bar { display: none; } body { padding: 0; } }
+</style>
+</head>
+<body>
+  <div class="print-bar"><button onclick="window.print()">Print / Save as PDF</button></div>
+
+  <img class="logo" src="${window.location.origin}/logo-urbnfettch.png" alt="URBNFETTCH — a unit of Sanil Chemicals" />
+  <div class="tagline">ALL DIVISIONS</div>
+
+  <hr class="rule" />
+
+  <div class="doc-title">Stock List</div>
+  <div class="doc-sub">${filterLabel}</div>
+
+  <table class="meta">
+    <tr><td class="label">Scope</td><td class="value">All divisions + Shared</td></tr>
+    <tr><td class="label">Filter</td><td class="value">${filterLabel}</td></tr>
+    <tr><td class="label">Date</td><td class="value">${new Date().toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" })}</td></tr>
+  </table>
+
+  <div class="summary">
+    <div><div class="num">${totalItems}</div><div class="lbl">Item${totalItems !== 1 ? "s" : ""}</div></div>
+    <div><div class="num ${totalLow > 0 ? "alert" : ""}">${totalLow}</div><div class="lbl">At/Below Reorder</div></div>
+  </div>
+
+  ${sectionsHTML}
+
+  <div class="disclaimer">This is a system-generated report and does not require a signature.</div>
+
+  <div class="footer">
+    <span>Generated ${fmtDate(new Date().toISOString())}</span>
+    <span>System-generated report — URBNFETTCH ERP System</span>
+  </div>
+</body>
+</html>`;
+}
+
 // One-click printable report for a single item — current stock, its lot
 // breakdown (raw material) or batch breakdown (finished good) if it has
 // one, and the full movement history. The live item card only shows a
@@ -3976,21 +4088,34 @@ function StockListView({ brandsData, sharedItems, canViewCosting }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex gap-1.5 overflow-x-auto pb-1">
-        {["All", "Low stock", ...CATEGORIES].map((f) => (
-          <button
-            key={f}
-            onClick={() => setFilter(f)}
-            className="px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors"
-            style={{
-              background: filter === f ? "#155830" : "transparent",
-              color: filter === f ? "#ffffff" : "#6B7280",
-              border: filter === f ? "none" : "1px solid #00000014",
-            }}
-          >
-            {f}
-          </button>
-        ))}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex gap-1.5 overflow-x-auto pb-1">
+          {["All", "Low stock", ...CATEGORIES].map((f) => (
+            <button
+              key={f}
+              onClick={() => setFilter(f)}
+              className="px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors"
+              style={{
+                background: filter === f ? "#155830" : "transparent",
+                color: filter === f ? "#ffffff" : "#6B7280",
+                border: filter === f ? "none" : "1px solid #00000014",
+              }}
+            >
+              {f}
+            </button>
+          ))}
+        </div>
+        <button
+          onClick={() => {
+            const win = window.open("", "_blank");
+            if (!win) return;
+            win.document.write(buildStockListReportHTML(sections.map((s) => ({ label: s.label, items: s.rows })), filter, canViewCosting));
+            win.document.close();
+          }}
+          className="flex items-center gap-1 text-[11px] text-zinc-500 shrink-0"
+        >
+          <Download size={13} /> Save PDF
+        </button>
       </div>
 
       {totalMatching === 0 && (
