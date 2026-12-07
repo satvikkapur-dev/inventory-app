@@ -3951,6 +3951,96 @@ function CombinedDashboard({ brandsData, sharedItems, canViewCosting }) {
   );
 }
 
+// A single browsable stock list across all three divisions, instead of
+// switching the division tab to see each one separately. Sectioned by
+// division, with Shared items (pooled across all divisions, and otherwise
+// repeated inside every division's own Items tab) broken out as their own
+// section instead of appearing redundantly under each one. Read-only —
+// editing/stock-in/out stays in each division's own Items tab, which
+// already knows which brand's data to update.
+function StockListView({ brandsData, sharedItems, canViewCosting }) {
+  const [filter, setFilter] = useState("All");
+
+  const matches = (item) => {
+    if (filter === "Low stock") return item.qty <= item.threshold;
+    if (filter === "All") return true;
+    return item.category === filter;
+  };
+
+  const sections = [
+    ...brandsData.map((b) => ({ key: b.key, label: b.meta.label, accent: b.meta.accent, items: b.items })),
+    { key: "shared", label: "Shared", accent: "#3E8E86", items: sharedItems },
+  ].map((s) => ({ ...s, rows: [...s.items].filter(matches).sort((a, b) => a.name.localeCompare(b.name)) }));
+
+  const totalMatching = sections.reduce((n, s) => n + s.rows.length, 0);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex gap-1.5 overflow-x-auto pb-1">
+        {["All", "Low stock", ...CATEGORIES].map((f) => (
+          <button
+            key={f}
+            onClick={() => setFilter(f)}
+            className="px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors"
+            style={{
+              background: filter === f ? "#155830" : "transparent",
+              color: filter === f ? "#ffffff" : "#6B7280",
+              border: filter === f ? "none" : "1px solid #00000014",
+            }}
+          >
+            {f}
+          </button>
+        ))}
+      </div>
+
+      {totalMatching === 0 && (
+        <p className="text-sm text-zinc-400 text-center py-10">No items match this filter.</p>
+      )}
+
+      {sections.map((s) => {
+        if (s.rows.length === 0) return null;
+        return (
+          <div key={s.key}>
+            <div className="flex items-center justify-between px-1 mb-1.5">
+              <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: s.accent }}>
+                {s.key === "shared" && <Layers size={12} />}
+                {s.label}
+              </div>
+              <span className="text-[10px] text-zinc-400">{s.rows.length} item{s.rows.length !== 1 ? "s" : ""}</span>
+            </div>
+            <div className="rounded-xl overflow-hidden" style={{ border: "1px solid #00000014" }}>
+              {s.rows.map((item, i) => {
+                const low = item.qty <= item.threshold;
+                const pct = item.threshold > 0 ? Math.min(100, (item.qty / (item.threshold * 2)) * 100) : 100;
+                const avg = canViewCosting ? avgCostOf(item) : 0;
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-3 px-3.5 py-2.5"
+                    style={{ background: "#FFFFFF", borderTop: i > 0 ? "1px solid #00000010" : "none" }}
+                  >
+                    <GaugeDot pct={pct} accent={low ? "#D1453B" : s.accent} size={28} />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-medium text-zinc-900 truncate">{item.name}</div>
+                      <div className="text-[11px] text-zinc-500 truncate">
+                        {item.category}{item.supplier?.name ? ` · ${item.supplier.name}` : ""}
+                        {canViewCosting && avg > 0 ? ` · ₹${avg.toFixed(2)}/${item.unit}` : ""}
+                      </div>
+                    </div>
+                    <span className="mono-font text-xs shrink-0" style={{ color: low ? "#D1453B" : "#27292E" }}>
+                      {fmtQty(item.qty)}{item.unit}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function SecretaryWidget({ name, accent }) {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState([
@@ -4150,6 +4240,7 @@ function AuthenticatedApp() {
   const TAB_META = {
     dashboard: { label: meta.label, icon: LayoutDashboard },
     overview: { label: "All Divisions", icon: Layers },
+    stocklist: { label: "Stock List", icon: Package },
     items: { label: "Items", icon: Package },
     orders: { label: "Orders", icon: ClipboardList },
     production: { label: "Production", icon: Factory },
@@ -4164,7 +4255,7 @@ function AuthenticatedApp() {
     : isHomecareOrdersOnly
     ? [{ key: "orders", label: "Orders", icon: ClipboardList, tabs: ["orders"] }]
     : [
-        ...(isBoss ? [{ key: "dashboard", label: "Dashboard", icon: LayoutDashboard, tabs: ["dashboard", "overview"] }] : []),
+        ...(isBoss ? [{ key: "dashboard", label: "Dashboard", icon: LayoutDashboard, tabs: ["dashboard", "overview", "stocklist"] }] : []),
         { key: "operations", label: "Operations", icon: Layers, tabs: ["orders", "items", "production", ...(canViewCosting ? ["costing"] : [])] },
         { key: "sales", label: "Sales", icon: ShoppingCart, tabs: ["sales"] },
         ...(canSeeLabTab || samplesOnly ? [{ key: "lab", label: TAB_META.lab.label, icon: TAB_META.lab.icon, tabs: ["lab"] }] : []),
@@ -4179,7 +4270,7 @@ function AuthenticatedApp() {
       setBrand("homecare");
     }
     if (samplesOnly) setLabSubTab("samples");
-    if ((tab === "dashboard" || tab === "overview") && !isBoss) setTab("items");
+    if ((tab === "dashboard" || tab === "overview" || tab === "stocklist") && !isBoss) setTab("items");
   }, [session]);
 
   const handleLogin = (user) => {
@@ -4687,6 +4778,8 @@ function AuthenticatedApp() {
           <Dashboard meta={meta} items={combined} batches={batches} sales={sales} canViewCosting={canViewCosting} />
         ) : tab === "overview" && isBoss ? (
           <CombinedDashboard brandsData={allBrandsData} sharedItems={sharedItems} canViewCosting={canViewCosting} />
+        ) : tab === "stocklist" && isBoss ? (
+          <StockListView brandsData={allBrandsData} sharedItems={sharedItems} canViewCosting={canViewCosting} />
         ) : tab === "items" ? (
           <>
             {showBulkImport && (
