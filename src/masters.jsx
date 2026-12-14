@@ -16,6 +16,8 @@ import {
   scaleRecipe,
   testsForBatch,
 } from "./stock";
+import { GoodsReceiptPanel, PurchaseBillsPanel, PurchaseOrdersPanel } from "./books.jsx";
+import { billAmount } from "./books.js";
 
 const UNITS = ["g", "kg", "ml", "L", "units", "drums", "cartons"];
 const inputCls =
@@ -469,6 +471,11 @@ function SupplierForm({ accent, supplier, rawMaterials, onSave, onClose }) {
   const [gstin, setGstin] = useState(supplier?.gstin || "");
   const [contact, setContact] = useState(supplier?.contact || "");
   const [phone, setPhone] = useState(supplier?.phone || "");
+  const [address, setAddress] = useState(supplier?.address || "");
+  const [creditLimit, setCreditLimit] = useState(supplier?.creditLimit ?? "");
+  const [creditDays, setCreditDays] = useState(supplier?.creditDays ?? "");
+  const [openingBalance, setOpeningBalance] = useState(supplier?.openingBalance ?? "");
+  const [openingSide, setOpeningSide] = useState(supplier?.openingSide === "Dr" ? "Dr" : "Cr");
   const [notes, setNotes] = useState(supplier?.notes || "");
   const [materialIds, setMaterialIds] = useState(supplier?.materialIds || []);
 
@@ -480,11 +487,17 @@ function SupplierForm({ accent, supplier, rawMaterials, onSave, onClose }) {
     if (!name.trim()) return;
     const materials = rawMaterials.filter((item) => materialIds.includes(item.id));
     onSave({
+      ...supplier,
       id: supplier?.id || uid(),
       name: name.trim(),
       gstin: gstin.trim(),
       contact: contact.trim(),
       phone: phone.trim(),
+      address: address.trim(),
+      creditLimit: Number(creditLimit) || 0,
+      creditDays: Number(creditDays) || 0,
+      openingBalance: Number(openingBalance) || 0,
+      openingSide: openingSide === "Dr" ? "Dr" : "Cr",
       notes: notes.trim(),
       materialIds: materials.map((item) => item.id),
       materialNames: materials.map((item) => item.name),
@@ -504,6 +517,14 @@ function SupplierForm({ accent, supplier, rawMaterials, onSave, onClose }) {
         <input placeholder="GSTIN" value={gstin} onChange={(e) => setGstin(e.target.value)} className={inputCls} />
         <input placeholder="Contact person" value={contact} onChange={(e) => setContact(e.target.value)} className={inputCls} />
         <div className="col-span-2"><input placeholder="Phone" value={phone} onChange={(e) => setPhone(e.target.value)} className={inputCls} /></div>
+        <div className="col-span-2"><textarea placeholder="Address" value={address} onChange={(e) => setAddress(e.target.value)} rows={2} className={inputCls} /></div>
+        <input placeholder="Credit limit ₹" type="number" value={creditLimit} onChange={(e) => setCreditLimit(e.target.value)} className={inputCls} />
+        <input placeholder="Credit days" type="number" value={creditDays} onChange={(e) => setCreditDays(e.target.value)} className={inputCls} />
+        <input placeholder="Opening balance ₹" type="number" value={openingBalance} onChange={(e) => setOpeningBalance(e.target.value)} className={inputCls} />
+        <select value={openingSide} onChange={(e) => setOpeningSide(e.target.value)} className={inputCls}>
+          <option value="Cr">Cr</option>
+          <option value="Dr">Dr</option>
+        </select>
         <div className="col-span-2"><textarea placeholder="Notes" value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} className={inputCls} /></div>
       </div>
       <div className="mt-3">
@@ -525,105 +546,14 @@ function SupplierForm({ accent, supplier, rawMaterials, onSave, onClose }) {
   );
 }
 
-function PurchaseForm({ accent, name, suppliers, items, onSave, onClose }) {
-  const [supplierId, setSupplierId] = useState("");
-  const [invoiceNo, setInvoiceNo] = useState("");
-  const [date, setDate] = useState(todayStr());
-  const [freight, setFreight] = useState("");
-  const [rows, setRows] = useState([{ id: uid(), itemId: "", qty: "", rate: "", gstPercent: "18" }]);
-  const stockable = (items || []).filter((item) => !item.merged && (item.category === "Raw material" || item.category === "Packaging"));
-  const supplier = suppliers.find((row) => row.id === supplierId);
-  const draft = {
-    freight,
-    lines: rows.map((row) => ({ qty: Number(row.qty) || 0, rate: Number(row.rate) || 0, gstPercent: Number(row.gstPercent) || 0 })),
-  };
-  const totals = purchaseTotals(draft);
-
-  const submit = () => {
-    if (!supplier || !invoiceNo.trim()) return;
-    const lines = rows.map((row) => {
-      const item = stockable.find((candidate) => candidate.id === row.itemId);
-      if (!item || !(Number(row.qty) > 0) || !(Number(row.rate) > 0)) return null;
-      return {
-        itemId: item.id,
-        itemName: item.name,
-        unit: item.unit,
-        qty: Number(row.qty),
-        rate: Number(row.rate),
-        gstPercent: Number(row.gstPercent) || 0,
-      };
-    }).filter(Boolean);
-    if (!lines.length) return;
-    onSave({
-      id: uid(),
-      supplierId: supplier.id,
-      supplierName: supplier.name,
-      invoiceNo: invoiceNo.trim(),
-      date,
-      freight: Number(freight) || 0,
-      lines,
-      by: name,
-      createdAt: new Date().toISOString(),
-    });
-    onClose();
-  };
-
-  return (
-    <div className="rounded-xl p-4 mb-3" style={{ background: "#F3F5F4", border: "1px solid #00000012" }}>
-      <div className="flex justify-between items-center mb-3">
-        <span className="text-sm font-semibold tracking-wide" style={{ color: accent }}>NEW PURCHASE</span>
-        <button onClick={onClose} aria-label="Close form"><X size={16} className="text-zinc-400" /></button>
-      </div>
-      <div className="grid grid-cols-2 gap-2">
-        <div className="col-span-2">
-          <select value={supplierId} onChange={(e) => setSupplierId(e.target.value)} className={inputCls}>
-            <option value="">Select supplier…</option>
-            {suppliers.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
-          </select>
-        </div>
-        <input placeholder="Invoice no." value={invoiceNo} onChange={(e) => setInvoiceNo(e.target.value)} className={inputCls} />
-        <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} />
-        <div className="col-span-2"><input placeholder="Freight (₹)" type="number" value={freight} onChange={(e) => setFreight(e.target.value)} className={inputCls} /></div>
-      </div>
-      <div className="mt-3 space-y-2">
-        <div className="text-[10px] uppercase tracking-wide text-zinc-400">Lines</div>
-        {rows.map((row) => (
-          <div key={row.id} className="grid grid-cols-2 gap-1.5">
-            <select value={row.itemId} onChange={(e) => setRows(rows.map((r) => r.id === row.id ? { ...r, itemId: e.target.value } : r))} className={inputCls + " col-span-2"}>
-              <option value="">Select item…</option>
-              {stockable.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.unit})</option>)}
-            </select>
-            <input placeholder="Qty" type="number" value={row.qty} onChange={(e) => setRows(rows.map((r) => r.id === row.id ? { ...r, qty: e.target.value } : r))} className={inputCls} />
-            <input placeholder="Rate ₹" type="number" value={row.rate} onChange={(e) => setRows(rows.map((r) => r.id === row.id ? { ...r, rate: e.target.value } : r))} className={inputCls} />
-            <input placeholder="GST %" type="number" value={row.gstPercent} onChange={(e) => setRows(rows.map((r) => r.id === row.id ? { ...r, gstPercent: e.target.value } : r))} className={inputCls} />
-            {rows.length > 1 && (
-              <button onClick={() => setRows(rows.filter((r) => r.id !== row.id))} className="text-xs text-zinc-400 text-left">Remove line</button>
-            )}
-          </div>
-        ))}
-        <button onClick={() => setRows([...rows, { id: uid(), itemId: "", qty: "", rate: "", gstPercent: "18" }])} className="text-xs flex items-center gap-1" style={{ color: accent }}>
-          <Plus size={12} /> Add line
-        </button>
-      </div>
-      <div className="mt-3 text-xs text-zinc-600 space-y-0.5">
-        <div className="flex justify-between"><span>Materials</span><span>₹{totals.net.toFixed(2)}</span></div>
-        <div className="flex justify-between"><span>GST</span><span>₹{totals.gst.toFixed(2)}</span></div>
-        <div className="flex justify-between"><span>Freight</span><span>₹{totals.freight.toFixed(2)}</span></div>
-        <div className="flex justify-between font-semibold text-zinc-800"><span>Total</span><span>₹{totals.total.toFixed(2)}</span></div>
-        <p className="text-[10px] text-zinc-400 pt-1">Lot price is the rate before GST. Freight stays on the invoice.</p>
-      </div>
-      <button onClick={submit} className="mt-3 w-full rounded-lg py-2 text-sm font-semibold" style={{ background: accent, color: "#ffffff" }}>
-        Post purchase & add stock
-      </button>
-    </div>
-  );
-}
-
-export function PurchasesScreen({ accent, name, suppliers, purchases, items, onSaveSupplier, onSavePurchase }) {
+export function PurchasesScreen({
+  accent, suppliers, purchases, items, onSaveSupplier,
+  purchaseOrders = [], goodsReceipts = [], purchaseBills = [],
+  onSavePo, onSaveGrn, onSaveBill,
+}) {
   const [section, setSection] = useState("register");
   const [showSupplier, setShowSupplier] = useState(false);
   const [editingSupplier, setEditingSupplier] = useState(null);
-  const [showPurchase, setShowPurchase] = useState(false);
   const [itemId, setItemId] = useState("");
   const [supplierId, setSupplierId] = useState("");
   const [from, setFrom] = useState("");
@@ -635,6 +565,13 @@ export function PurchasesScreen({ accent, name, suppliers, purchases, items, onS
     if (from && purchase.date < from) return false;
     if (to && purchase.date > to) return false;
     if (itemId && !(purchase.lines || []).some((line) => line.itemId === itemId)) return false;
+    return true;
+  });
+  const filteredBills = (purchaseBills || []).filter((bill) => {
+    if (supplierId && bill.supplierId !== supplierId) return false;
+    if (from && bill.date < from) return false;
+    if (to && bill.date > to) return false;
+    if (itemId && !(bill.lines || []).some((line) => line.itemId === itemId)) return false;
     return true;
   });
 
@@ -656,8 +593,8 @@ export function PurchasesScreen({ accent, name, suppliers, purchases, items, onS
 
   return (
     <>
-      <div className="flex gap-1.5 mb-3">
-        {[{ key: "register", label: "Register" }, { key: "suppliers", label: "Suppliers" }].map((tab) => (
+      <div className="flex gap-1.5 mb-3 overflow-x-auto">
+        {[{ key: "register", label: "Register" }, { key: "orders", label: "Orders" }, { key: "receipts", label: "Receipts" }, { key: "bills", label: "Bills" }, { key: "suppliers", label: "Suppliers" }].map((tab) => (
           <button
             key={tab.key}
             onClick={() => setSection(tab.key)}
@@ -673,7 +610,13 @@ export function PurchasesScreen({ accent, name, suppliers, purchases, items, onS
         ))}
       </div>
 
-      {section === "suppliers" ? (
+      {section === "orders" ? (
+        <PurchaseOrdersPanel accent={accent} suppliers={suppliers || []} items={items} purchaseOrders={purchaseOrders} goodsReceipts={goodsReceipts} onSave={onSavePo} />
+      ) : section === "receipts" ? (
+        <GoodsReceiptPanel accent={accent} purchaseOrders={purchaseOrders} goodsReceipts={goodsReceipts} onSave={onSaveGrn} />
+      ) : section === "bills" ? (
+        <PurchaseBillsPanel accent={accent} goodsReceipts={goodsReceipts} purchaseBills={purchaseBills} onSave={onSaveBill} />
+      ) : section === "suppliers" ? (
         <>
           {(showSupplier || editingSupplier) && (
             <SupplierForm
@@ -695,6 +638,15 @@ export function PurchasesScreen({ accent, name, suppliers, purchases, items, onS
                 <div className="text-xs text-zinc-500 mt-0.5">
                   {[supplier.gstin, supplier.contact, supplier.phone].filter(Boolean).join(" · ") || "No contact yet"}
                 </div>
+                {(supplier.address || Number(supplier.creditLimit) > 0 || Number(supplier.openingBalance) > 0) && (
+                  <div className="text-[11px] text-zinc-400 mt-1">
+                    {[
+                      supplier.address,
+                      Number(supplier.creditLimit) > 0 ? `Limit ₹${Number(supplier.creditLimit).toFixed(2)} · ${supplier.creditDays || 0} days` : "",
+                      Number(supplier.openingBalance) > 0 ? `Opening ₹${Number(supplier.openingBalance).toFixed(2)} ${supplier.openingSide || "Cr"}` : "",
+                    ].filter(Boolean).join(" · ")}
+                  </div>
+                )}
                 {(supplier.materialNames || []).length > 0 && (
                   <div className="text-[11px] text-zinc-400 mt-1">{supplier.materialNames.join(", ")}</div>
                 )}
@@ -707,9 +659,7 @@ export function PurchasesScreen({ accent, name, suppliers, purchases, items, onS
         </>
       ) : (
         <>
-          {showPurchase && (
-            <PurchaseForm accent={accent} name={name} suppliers={suppliers || []} items={items} onSave={onSavePurchase} onClose={() => setShowPurchase(false)} />
-          )}
+          <p className="text-[11px] text-zinc-500 mb-3">New stock comes in on a goods receipt. A bill does not add it again. Entries already listed here already added stock and stay on the supplier ledger.</p>
           <div className="grid grid-cols-2 gap-2 mb-3">
             <select value={supplierId} onChange={(e) => setSupplierId(e.target.value)} className={inputCls}>
               <option value="">All suppliers</option>
@@ -727,7 +677,7 @@ export function PurchasesScreen({ accent, name, suppliers, purchases, items, onS
               <Download size={13} /> Export CSV
             </button>
           </div>
-          {filtered.length === 0 && !showPurchase && (
+          {filtered.length === 0 && filteredBills.length === 0 && (
             <p className="text-sm text-zinc-500 text-center py-10">No purchases in this view.</p>
           )}
           <div className="space-y-2">
@@ -758,9 +708,36 @@ export function PurchasesScreen({ accent, name, suppliers, purchases, items, onS
               );
             })}
           </div>
-          <button onClick={() => setShowPurchase(true)} className="fixed bottom-6 right-6 w-12 h-12 rounded-full flex items-center justify-center shadow-lg z-30" style={{ background: accent }} aria-label="Log purchase">
-            <Plus size={22} color="#ffffff" strokeWidth={2.5} />
-          </button>
+          {filteredBills.length > 0 && (
+            <div className="space-y-2 mt-3">
+              <div className="text-[10px] uppercase tracking-wide text-zinc-400">Bills linked to receipts</div>
+              {filteredBills.map((bill) => {
+                const lines = itemId ? (bill.lines || []).filter((line) => line.itemId === itemId) : (bill.lines || []);
+                return (
+                  <div key={bill.id} className="rounded-xl p-3.5" style={{ background: "#ffffff", border: "1px solid #00000014" }}>
+                    <div className="flex justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-medium text-zinc-900">{bill.supplierName}</div>
+                        <div className="text-xs text-zinc-500">{bill.number} · {bill.date}</div>
+                      </div>
+                      <div className="text-sm font-semibold" style={{ color: accent }}>₹{billAmount(bill).toFixed(2)}</div>
+                    </div>
+                    <div className="mt-2 space-y-0.5">
+                      {lines.map((line, index) => (
+                        <div key={line.id || index} className="flex justify-between text-xs text-zinc-600">
+                          <span>{line.itemName} · {fmtQty(line.qty)}{line.unit}</span>
+                          <span>₹{line.rate}</span>
+                        </div>
+                      ))}
+                    </div>
+                    {Number(bill.freight) > 0 && (
+                      <div className="text-[11px] text-zinc-400 mt-1">Freight ₹{Number(bill.freight).toFixed(2)}</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </>
       )}
     </>

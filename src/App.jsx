@@ -4,9 +4,11 @@ import {
   DEFAULT_OVERHEAD_PERCENT,
   GST_RATE,
   applyBatchStock,
+  applyChallanStock,
   applyFinishedGoodDelta,
+  applyGoodsReceipt,
   applyItemMerge,
-  applyPurchase,
+  applyNoteStock,
   avgCostOf,
   collapseEditHistory,
   computeLaborCost,
@@ -35,6 +37,20 @@ import {
   recentBatchesForProduct,
   recipeChoices,
 } from "./masters";
+import { AccountsDesk, SalesDesk } from "./books.jsx";
+import {
+  buildInvoiceHTML,
+  buildPartyLedger,
+  divisionPrefix,
+  nextDocNumber,
+  planChallan,
+  planCustomerReturn,
+  planGoodsReceipt,
+  planPurchaseBill,
+  planSalesInvoice,
+  planSupplierReturn,
+  planVoucher,
+} from "./books.js";
 import { onAuthStateChanged, signInAnonymously } from "firebase/auth";
 import { db, auth } from "./firebase";
 import {
@@ -42,7 +58,7 @@ import {
   Truck, Clock, ArrowDownCircle, ArrowUpCircle, RotateCcw, User, History as HistoryIcon,
   Shield, LogIn, Pencil, Factory, UploadCloud, Layers, ShoppingCart, LayoutDashboard, TrendingUp,
   FlaskConical, CheckCircle2, XCircle, Download, ClipboardList, CalendarClock,
-  Inbox, MinusCircle, MessageCircle, Send, Bot, Calculator, BookOpen, Receipt, GitMerge,
+  Inbox, MinusCircle, MessageCircle, Send, Bot, Calculator, BookOpen, Receipt, GitMerge, FileText, Wallet,
 } from "lucide-react";
 import {
   ResponsiveContainer, LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -740,6 +756,55 @@ function useBrandDoc(collectionName, brand, field) {
   };
 
   return { rows, save };
+}
+
+const EMPTY_BOOKS = {
+  customers: [],
+  purchaseOrders: [],
+  goodsReceipts: [],
+  purchaseBills: [],
+  salesOrders: [],
+  challans: [],
+  invoices: [],
+  vouchers: [],
+  notes: [],
+};
+
+function useBooks(brand) {
+  const [books, setBooks] = useState(EMPTY_BOOKS);
+
+  useEffect(() => {
+    const ref = doc(db, "books", brand);
+    const unsub = onSnapshot(ref, (snap) => {
+      const data = snap.exists() ? snap.data() : {};
+      setBooks({
+        customers: data.customers || [],
+        purchaseOrders: data.purchaseOrders || [],
+        goodsReceipts: data.goodsReceipts || [],
+        purchaseBills: data.purchaseBills || [],
+        salesOrders: data.salesOrders || [],
+        challans: data.challans || [],
+        invoices: data.invoices || [],
+        vouchers: data.vouchers || [],
+        notes: data.notes || [],
+      });
+    }, (err) => {
+      console.error(`Firestore read failed (books/${brand})`, err);
+    });
+    return () => unsub();
+  }, [brand]);
+
+  const save = async (patch, opts) => {
+    setBooks((prev) => ({ ...prev, ...patch }));
+    if (opts && opts.persist === false) return;
+    try {
+      await setDoc(doc(db, "books", brand), sanitize(patch), { merge: true });
+    } catch (e) {
+      console.error("Failed to save books", e);
+    }
+  };
+
+  return { books, save };
 }
 
 function useProduction(brand) {
@@ -4339,6 +4404,16 @@ function AuthenticatedApp() {
   const urbnfettchPurchases = useBrandDoc("purchases", "urbnfettch", "purchases");
   const homecarePurchases = useBrandDoc("purchases", "homecare", "purchases");
   const textilesPurchases = useBrandDoc("purchases", "textiles", "purchases");
+  const urbnfettchBooks = useBooks("urbnfettch");
+  const homecareBooks = useBooks("homecare");
+  const textilesBooks = useBooks("textiles");
+  const booksByBrand = {
+    urbnfettch: urbnfettchBooks,
+    homecare: homecareBooks,
+    textiles: textilesBooks,
+  };
+  const books = booksByBrand[brand].books;
+  const saveBooks = booksByBrand[brand].save;
   const mastersByBrand = {
     urbnfettch: { recipes: urbnfettchRecipes, suppliers: urbnfettchSuppliers, purchases: urbnfettchPurchases },
     homecare: { recipes: homecareRecipes, suppliers: homecareSuppliers, purchases: homecarePurchases },
@@ -4387,6 +4462,8 @@ function AuthenticatedApp() {
     purchases: { label: "Purchases", icon: Receipt },
     costing: { label: "Costing", icon: Calculator },
     sales: { label: "Sales", icon: ShoppingCart },
+    billing: { label: "Billing", icon: FileText },
+    accounts: { label: "Accounts", icon: Wallet },
     lab: { label: canSeeLabTab ? "Lab" : "Samples", icon: canSeeLabTab ? FlaskConical : Inbox },
     history: { label: "History", icon: HistoryIcon },
     logins: { label: "Logins", icon: Shield },
@@ -4398,7 +4475,8 @@ function AuthenticatedApp() {
     : [
         ...(isBoss ? [{ key: "dashboard", label: "Dashboard", icon: LayoutDashboard, tabs: ["dashboard", "overview", "stocklist"] }] : []),
         { key: "operations", label: "Operations", icon: Layers, tabs: ["orders", "items", "production", "recipes", ...(canEnterPrice ? ["purchases"] : []), ...(canViewCosting ? ["costing"] : [])] },
-        { key: "sales", label: "Sales", icon: ShoppingCart, tabs: ["sales"] },
+        { key: "sales", label: "Sales", icon: ShoppingCart, tabs: ["sales", "billing"] },
+        { key: "accounts", label: "Accounts", icon: Wallet, tabs: ["accounts"] },
         ...(canSeeLabTab || samplesOnly ? [{ key: "lab", label: TAB_META.lab.label, icon: TAB_META.lab.icon, tabs: ["lab"] }] : []),
         { key: "records", label: "Records", icon: HistoryIcon, tabs: isBoss ? ["history", "logins"] : ["history"] },
       ];
@@ -4518,6 +4596,18 @@ function AuthenticatedApp() {
         return { ...supplier, materialNames: ids.map((id, index) => (id === item.id || normName(names[index]) === oldKey ? newName : names[index] || "")) };
       });
       if (nextSuppliers.some((supplier, i) => supplier !== masters.suppliers.rows[i])) masters.suppliers.save(nextSuppliers);
+
+      const bookHook = booksByBrand[bKey];
+      const bookPatch = {};
+      ["purchaseOrders", "goodsReceipts", "purchaseBills", "salesOrders", "challans", "invoices", "notes"].forEach((field) => {
+        const rows = bookHook.books[field] || [];
+        if (!rows.some((doc) => (doc.lines || []).some(matchesMaterial))) return;
+        bookPatch[field] = rows.map((doc) => {
+          if (!(doc.lines || []).some(matchesMaterial)) return doc;
+          return { ...doc, lines: doc.lines.map((line) => (matchesMaterial(line) ? { ...line, itemName: newName } : line)) };
+        });
+      });
+      if (Object.keys(bookPatch).length) bookHook.save(bookPatch);
     });
   };
 
@@ -4569,12 +4659,14 @@ function AuthenticatedApp() {
     const hasBatches = !!parts.batches;
     const hasSales = !!parts.sales;
     const hasPurchases = !!parts.purchases;
-    if (!itemsChanged && !sharedChanged && !hasBatches && !hasSales && !hasPurchases) return;
+    const booksPatch = parts.books || null;
+    if (!itemsChanged && !sharedChanged && !hasBatches && !hasSales && !hasPurchases && !booksPatch) return;
     if (itemsChanged) save(parts.items, { persist: false });
     if (sharedChanged) saveShared(parts.sharedItems, { persist: false });
     if (hasBatches) saveBatches(parts.batches, { persist: false });
     if (hasSales) saveSales(parts.sales, { persist: false });
     if (hasPurchases) savePurchases(parts.purchases, { persist: false });
+    if (booksPatch) saveBooks(booksPatch, { persist: false });
 
     const writeAll = (writer, sharedPayload) => {
       if (itemsChanged) writer.set(doc(db, "inventory", brand), { items: sanitize(parts.items) });
@@ -4582,6 +4674,7 @@ function AuthenticatedApp() {
       if (hasBatches) writer.set(doc(db, "production", brand), { batches: sanitize(parts.batches) });
       if (hasSales) writer.set(doc(db, "sales", brand), { sales: sanitize(parts.sales) });
       if (hasPurchases) writer.set(doc(db, "purchases", brand), { purchases: sanitize(parts.purchases) });
+      if (booksPatch) writer.set(doc(db, "books", brand), sanitize(booksPatch), { merge: true });
     };
 
     const queueWhole = async () => {
@@ -4793,17 +4886,242 @@ function AuthenticatedApp() {
     return item;
   };
 
-  const logPurchase = (purchase) => {
-    const result = applyPurchase(purchase, items, sharedItems, session.name);
-    if (!result.ok) {
-      window.alert("Nothing was posted. Each line needs an item, a quantity and a rate.");
-      return;
+  const docNumber = (rows, date, suffix) => {
+    const prefix = suffix ? `${divisionPrefix(brand)}/${suffix}` : divisionPrefix(brand);
+    return nextDocNumber((rows || []).map((row) => row.number), date, prefix);
+  };
+
+  const rejectPlan = (plan) => {
+    if (plan.reason === "over") window.alert("That quantity is more than what is still open.");
+    else if (plan.reason === "price") window.alert("Each line needs a rate.");
+    else if (plan.reason === "amount" || plan.reason === "over-voucher" || plan.reason === "bill" || plan.reason === "over-bill") window.alert("That allocation is more than the voucher or the open bill.");
+    else window.alert("Add a quantity that is still open.");
+    return false;
+  };
+
+  const saveCustomer = (customer) => {
+    const list = books.customers;
+    const exists = list.some((row) => row.id === customer.id);
+    saveBooks({ customers: exists ? list.map((row) => (row.id === customer.id ? customer : row)) : [customer, ...list] });
+  };
+
+  const postPurchaseOrder = (draft) => {
+    const order = {
+      id: uid(),
+      number: docNumber(books.purchaseOrders, draft.date, "PO"),
+      date: draft.date,
+      supplierId: draft.supplierId,
+      supplierName: draft.supplierName,
+      lines: draft.lines,
+      by: session.name,
+      createdAt: new Date().toISOString(),
+    };
+    saveBooks({ purchaseOrders: [order, ...books.purchaseOrders] });
+  };
+
+  const postGoodsReceipt = (draft) => {
+    const po = books.purchaseOrders.find((row) => row.id === draft.poId);
+    const plan = planGoodsReceipt(po, books.goodsReceipts, draft.lines);
+    if (!plan.ok) return rejectPlan(plan);
+    const grn = {
+      id: uid(),
+      number: docNumber(books.goodsReceipts, draft.date, "GRN"),
+      date: draft.date,
+      poId: po.id,
+      poNumber: po.number,
+      supplierId: po.supplierId,
+      supplierName: po.supplierName,
+      lines: plan.lines.map((line) => ({ ...line, id: uid() })),
+      by: session.name,
+      createdAt: new Date().toISOString(),
+    };
+    const result = applyGoodsReceipt(grn, items, sharedItems, session.name);
+    const lines = grn.lines.map((line) => {
+      const posted = result.posted.find((row) => row.poLineId === line.poLineId);
+      return posted ? { ...line, qty: posted.qty, rate: posted.rate, lotId: posted.lotId || null } : null;
+    }).filter(Boolean);
+    if (!lines.length) {
+      window.alert("Nothing was received. The item needs to still be on the stock list.");
+      return false;
     }
     commitDocs({
       items: result.nextItems,
       sharedItems: result.nextSharedItems,
-      purchases: [purchase, ...purchases],
+      books: { goodsReceipts: [{ ...grn, lines }, ...books.goodsReceipts] },
     });
+  };
+
+  const postPurchaseBill = (draft) => {
+    const mine = books.goodsReceipts.filter((grn) => grn.supplierId === draft.supplierId);
+    const plan = planPurchaseBill(mine, books.purchaseBills, draft.lines);
+    if (!plan.ok) return rejectPlan(plan);
+    const grnIds = [];
+    plan.lines.forEach((line) => {
+      const grn = mine.find((row) => (row.lines || []).some((item) => item.id === line.grnLineId));
+      if (grn && !grnIds.includes(grn.id)) grnIds.push(grn.id);
+    });
+    const bill = {
+      id: uid(),
+      number: docNumber(books.purchaseBills, draft.date, "PB"),
+      date: draft.date,
+      supplierId: draft.supplierId,
+      supplierName: draft.supplierName,
+      grnIds,
+      lines: plan.lines.map((line) => ({ ...line, id: uid() })),
+      freight: Number(draft.freight) || 0,
+      by: session.name,
+      createdAt: new Date().toISOString(),
+    };
+    saveBooks({ purchaseBills: [bill, ...books.purchaseBills] });
+  };
+
+  const postSalesOrder = (draft) => {
+    saveBooks({
+      salesOrders: [{
+        id: uid(),
+        number: docNumber(books.salesOrders, draft.date, "SO"),
+        date: draft.date,
+        customerId: draft.customerId || null,
+        customerName: draft.customerName,
+        lines: draft.lines,
+        by: session.name,
+        createdAt: new Date().toISOString(),
+      }, ...books.salesOrders],
+    });
+  };
+
+  const postChallan = (draft) => {
+    const order = books.salesOrders.find((row) => row.id === draft.soId);
+    const plan = planChallan(order, books.challans, draft.lines);
+    if (!plan.ok) return rejectPlan(plan);
+    const challan = {
+      id: uid(),
+      number: docNumber(books.challans, draft.date, "DC"),
+      date: draft.date,
+      soId: order.id,
+      soNumber: order.number,
+      customerId: order.customerId || null,
+      customerName: order.customerName,
+      lines: plan.lines.map((line) => ({ ...line, id: uid() })),
+      by: session.name,
+      createdAt: new Date().toISOString(),
+    };
+    const result = applyChallanStock(challan, items, sharedItems, session.name);
+    const lines = result.lines.filter((line) => line.posted);
+    if (!lines.length) {
+      window.alert("Nothing was delivered. The item needs to still be on the stock list.");
+      return false;
+    }
+    commitDocs({
+      items: result.nextItems,
+      sharedItems: result.nextSharedItems,
+      books: { challans: [{ ...challan, lines }, ...books.challans] },
+    });
+  };
+
+  const postInvoice = (draft) => {
+    const mine = books.challans.filter((challan) => (draft.customerId ? challan.customerId === draft.customerId : challan.customerName === draft.customerName));
+    const plan = planSalesInvoice(mine, books.invoices, draft.lines);
+    if (!plan.ok) return rejectPlan(plan);
+    const challanIds = [];
+    plan.lines.forEach((line) => {
+      const challan = mine.find((row) => (row.lines || []).some((item) => item.id === line.challanLineId));
+      if (challan && !challanIds.includes(challan.id)) challanIds.push(challan.id);
+    });
+    saveBooks({
+      invoices: [{
+        id: uid(),
+        number: docNumber(books.invoices, draft.date, ""),
+        date: draft.date,
+        customerId: draft.customerId || null,
+        customerName: draft.customerName,
+        challanIds,
+        lines: plan.lines.map((line) => ({ ...line, id: uid() })),
+        by: session.name,
+        createdAt: new Date().toISOString(),
+      }, ...books.invoices],
+    });
+  };
+
+  const postVoucher = (draft) => {
+    const ledger = buildPartyLedger({
+      party: draft.party,
+      partyKind: draft.partyKind,
+      sales,
+      invoices: books.invoices,
+      purchases,
+      bills: books.purchaseBills,
+      vouchers: books.vouchers,
+      notes: books.notes,
+      asOf: draft.date,
+    });
+    const plan = planVoucher({ amount: draft.amount, allocations: draft.allocations, openBills: ledger.bills });
+    if (!plan.ok) return rejectPlan(plan);
+    saveBooks({
+      vouchers: [{
+        id: uid(),
+        type: draft.type,
+        number: docNumber(books.vouchers, draft.date, draft.type === "payment" ? "PV" : "RV"),
+        date: draft.date,
+        partyKind: draft.partyKind,
+        partyId: draft.partyId || null,
+        partyName: draft.partyName,
+        amount: round2(Number(draft.amount) || 0),
+        mode: draft.mode || "cash",
+        ref: (draft.ref || "").trim(),
+        allocations: plan.allocations,
+        by: session.name,
+        createdAt: new Date().toISOString(),
+      }, ...books.vouchers],
+    });
+  };
+
+  const postNote = (draft) => {
+    let line = null;
+    if (draft.effect === "rate") {
+      if (!(Number(draft.amount) > 0)) {
+        window.alert("Enter the amount of the rate difference.");
+        return false;
+      }
+      line = { id: uid(), effect: "rate", amount: round2(draft.amount), itemName: "Rate difference" };
+    } else if (draft.partyKind === "supplier") {
+      const plan = planSupplierReturn(draft.sourceLine, books.notes, draft.qty);
+      if (!plan.ok) return rejectPlan(plan);
+      line = { ...plan.line, id: uid() };
+    } else {
+      const plan = planCustomerReturn(draft.sourceLine, books.notes, draft.qty);
+      if (!plan.ok) return rejectPlan(plan);
+      line = { ...plan.line, id: uid() };
+    }
+    const note = {
+      id: uid(),
+      kind: draft.kind,
+      number: docNumber(books.notes, draft.date, draft.kind === "debit" ? "DN" : "CN"),
+      date: draft.date,
+      partyKind: draft.partyKind,
+      partyId: draft.partyId || null,
+      partyName: draft.partyName,
+      againstId: draft.againstId || null,
+      lines: [line],
+      by: session.name,
+      createdAt: new Date().toISOString(),
+    };
+    const result = applyNoteStock(note, items, sharedItems, session.name);
+    const patch = { notes: [note, ...books.notes] };
+    if (result.itemsChanged || result.sharedChanged) {
+      commitDocs({ items: result.nextItems, sharedItems: result.nextSharedItems, books: patch });
+    } else {
+      saveBooks(patch);
+    }
+  };
+
+  const printInvoice = (invoice) => {
+    const party = books.customers.find((row) => row.id && row.id === invoice.customerId) || { name: invoice.customerName, address: "" };
+    const html = buildInvoiceHTML({ invoice, party, divisionLabel: meta.label });
+    const win = window.open("", "_blank");
+    if (!win) return;
+    win.document.write(html);
+    win.document.close();
   };
 
   const applyMerge = async (keepId, duplicateIds) => {
@@ -4910,6 +5228,7 @@ function AuthenticatedApp() {
           recipes: (await readDoc("recipes", b))?.recipes || [],
           suppliers: (await readDoc("suppliers", b))?.suppliers || [],
           purchases: (await readDoc("purchases", b))?.purchases || [],
+          books: (await readDoc("books", b)) || {},
         };
       }
       const backup = {
@@ -5286,12 +5605,16 @@ function AuthenticatedApp() {
         ) : tab === "purchases" && canEnterPrice ? (
           <PurchasesScreen
             accent={meta.accent}
-            name={session.name}
             suppliers={suppliers}
             purchases={purchases}
             items={combined}
             onSaveSupplier={saveSupplier}
-            onSavePurchase={logPurchase}
+            purchaseOrders={books.purchaseOrders}
+            goodsReceipts={books.goodsReceipts}
+            purchaseBills={books.purchaseBills}
+            onSavePo={postPurchaseOrder}
+            onSaveGrn={postGoodsReceipt}
+            onSaveBill={postPurchaseBill}
           />
         ) : tab === "costing" && canViewCosting ? (
           <div className="space-y-3">
@@ -5364,6 +5687,36 @@ function AuthenticatedApp() {
               ))}
             </div>
           </>
+        ) : tab === "billing" ? (
+          <SalesDesk
+            accent={meta.accent}
+            brandLabel={meta.label}
+            customers={books.customers}
+            sales={sales}
+            orders={orders}
+            salesOrders={books.salesOrders}
+            challans={books.challans}
+            invoices={books.invoices}
+            items={combined}
+            onSaveOrder={postSalesOrder}
+            onSaveChallan={postChallan}
+            onSaveInvoice={postInvoice}
+            onPrint={printInvoice}
+          />
+        ) : tab === "accounts" ? (
+          <AccountsDesk
+            accent={meta.accent}
+            customers={books.customers}
+            suppliers={suppliers}
+            sales={sales}
+            orders={orders}
+            purchases={purchases}
+            books={books}
+            canSeePurchaseMoney={canEnterPrice}
+            onSaveCustomer={saveCustomer}
+            onSaveVoucher={postVoucher}
+            onSaveNote={postNote}
+          />
         ) : tab === "lab" ? (
           <>
             {!samplesOnly && (

@@ -196,11 +196,11 @@ export function consumeMaterial(item, qtyNeeded) {
 // Missing price does not merge into the previous lot.
 export function addStockInLot(item, qty, price) {
   if (item.category !== "Raw material") {
-    return { qty: round2((item.qty || 0) + qty), lots: item.lots || null, rejected: false };
+    return { qty: round2((item.qty || 0) + qty), lots: item.lots || null, rejected: false, lot: null };
   }
   const numeric = typeof price === "number" ? price : (price === "" || price == null ? NaN : Number(price));
   if (!(numeric > 0)) {
-    return { qty: item.qty, lots: item.lots || null, rejected: true };
+    return { qty: item.qty, lots: item.lots || null, rejected: true, lot: null };
   }
   const lots = Array.isArray(item.lots) ? item.lots.map((l) => l) : [];
   if (!Array.isArray(item.lots) && item.qty > 0) {
@@ -211,8 +211,9 @@ export function addStockInLot(item, qty, price) {
       date: new Date().toISOString(),
     });
   }
-  lots.push({ id: uid(), qty: round2(qty), price: numeric, date: new Date().toISOString() });
-  return { qty: round2((item.qty || 0) + qty), lots, rejected: false };
+  const created = { id: uid(), qty: round2(qty), price: numeric, date: new Date().toISOString() };
+  lots.push(created);
+  return { qty: round2((item.qty || 0) + qty), lots, rejected: false, lot: created };
 }
 
 export function stockIn(item, qty, enteredPrice, opts = {}) {
@@ -1333,6 +1334,229 @@ export function applyPurchase(purchase, items, sharedItems, actorName) {
     ok: posted.length > 0,
     posted,
     skipped,
+    nextItems: books.state.items,
+    nextSharedItems: books.state.shared,
+    itemsChanged: books.state.itemsChanged,
+    sharedChanged: books.state.sharedChanged,
+  };
+}
+
+function consumePreferringLot(item, lotId, qtyNeeded) {
+  const need = round2(qtyNeeded);
+  if (!Array.isArray(item.lots) || item.lots.length === 0) return consumeMaterial(item, need);
+  let remaining = need;
+  const lots = item.lots.map((lot) => ({ ...lot }));
+  const breakdown = [];
+  const take = (lot, qty) => {
+    const used = round2(Math.min(Math.max(0, lot.qty), qty));
+    if (!(used > 0)) return 0;
+    lot.qty = round2(lot.qty - used);
+    breakdown.push({ lotId: lot.id, qty: used });
+    return used;
+  };
+  if (lotId) {
+    const preferred = lots.find((lot) => lot.id === lotId && lot.qty > 0);
+    if (preferred) remaining = round2(remaining - take(preferred, remaining));
+  }
+  for (const lot of lots) {
+    if (!(remaining > 0)) break;
+    remaining = round2(remaining - take(lot, remaining));
+  }
+  const consumedQty = round2(need - Math.max(0, remaining));
+  let cost = 0;
+  for (const row of breakdown) {
+    const source = item.lots.find((lot) => lot.id === row.lotId);
+    cost += row.qty * (source ? Number(source.price) || 0 : 0);
+  }
+  return {
+    cost,
+    newQty: round2((item.qty || 0) - need),
+    newLots: lots,
+    unitCostUsed: consumedQty > 0 ? cost / consumedQty : (item.costPerUnit || 0),
+    lotsUsed: breakdown,
+    shortfall: round2(Math.max(0, remaining)),
+  };
+}
+
+// A goods receipt opens one lot per raw-material line at the purchase-order
+// rate. The bill does not call this — stock is counted on the GRN only.
+export function applyGoodsReceipt(grn, items, sharedItems, actorName) {
+  const books = openBooks(items || [], sharedItems || []);
+  const posted = [];
+  const skipped = [];
+  for (const line of (grn && grn.lines) || []) {
+    const qty = round2(Number(line.qty) || 0);
+    const rate = Number(line.rate);
+    if (!(qty > 0) || !(rate > 0) || !books.findId(line.itemId)) {
+      skipped.push({ ...line, reason: !(qty > 0) ? "qty" : !(rate > 0) ? "price" : "missing" });
+      continue;
+    }
+    let lotId = null;
+    let rejected = false;
+    books.updateId(line.itemId, (original) => {
+      const added = addStockInLot(original, qty, rate);
+      if (added.rejected) {
+        rejected = true;
+        return original;
+      }
+      lotId = added.lot ? added.lot.id : null;
+      const changes = {
+        qty: added.qty,
+        lastPurchase: preferPurchase(original.lastPurchase, purchaseStamp({
+          ...grn,
+          invoiceNo: grn.number || grn.invoiceNo || null,
+        }, rate)),
+        historyEntry: makeEntry({
+          type: "in",
+          qty,
+          note: `GRN ${grn.number || "—"} — ${grn.supplierName || "supplier"}`.replace(/\s+/g, " ").trim(),
+          by: actorName,
+          balance: added.qty,
+          priceNote: `₹${rate}/${original.unit || line.unit || ""}`.trim(),
+        }),
+      };
+      if (original.category === "Raw material") changes.lots = added.lots;
+      return stampItem(original, changes);
+    });
+    if (rejected) skipped.push({ ...line, reason: "price" });
+    else posted.push({ ...line, qty, rate, lotId });
+  }
+  return {
+    ok: posted.length > 0,
+    posted,
+    skipped,
+    nextItems: books.state.items,
+    nextSharedItems: books.state.shared,
+    itemsChanged: books.state.itemsChanged,
+    sharedChanged: books.state.sharedChanged,
+  };
+}
+
+// A delivery challan is the stock-out. Raw materials leave by FIFO lots.
+// Finished goods use the same quantity movement as a direct sale.
+export function applyChallanStock(challan, items, sharedItems, actorName) {
+  const books = openBooks(items || [], sharedItems || []);
+  const lines = [];
+  for (const line of (challan && challan.lines) || []) {
+    const qty = round2(Number(line.qty) || 0);
+    if (!(qty > 0) || !books.findId(line.itemId)) {
+      lines.push({ ...line, qty, posted: false });
+      continue;
+    }
+    const current = books.getById(line.itemId);
+    const tracked = Array.isArray(current.lots) && (current.category === "Raw material" || current.lots.length > 0);
+    if (tracked) {
+      let consumed = null;
+      books.updateId(line.itemId, (original) => {
+        consumed = consumeMaterial(original, qty);
+        return stampItem(original, {
+          qty: consumed.newQty,
+          ...(consumed.newLots != null ? { lots: consumed.newLots } : {}),
+          historyEntry: makeEntry({
+            type: "out",
+            qty,
+            note: `Challan ${challan.number || "—"} — ${challan.customerName || "customer"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: consumed.newQty,
+            refSale: challan.id,
+            priceNote: consumed.unitCostUsed ? `₹${consumed.unitCostUsed.toFixed(2)}/${original.unit || line.unit || ""}` : null,
+          }),
+        });
+      });
+      lines.push({
+        ...line,
+        qty,
+        posted: true,
+        lotsUsed: consumed.lotsUsed,
+        unitCostUsed: consumed.unitCostUsed,
+      });
+    } else {
+      books.updateId(line.itemId, (original) => {
+        const newQty = round2((original.qty || 0) - qty);
+        return stampItem(original, {
+          qty: newQty,
+          historyEntry: makeEntry({
+            type: "out",
+            qty,
+            note: `Challan ${challan.number || "—"} — ${challan.customerName || "customer"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: newQty,
+            refSale: challan.id,
+          }),
+        });
+      });
+      lines.push({ ...line, qty, posted: true, lotsUsed: null });
+    }
+  }
+  return {
+    ok: lines.some((line) => line.posted),
+    lines,
+    nextItems: books.state.items,
+    nextSharedItems: books.state.shared,
+    itemsChanged: books.state.itemsChanged,
+    sharedChanged: books.state.sharedChanged,
+  };
+}
+
+// Customer credit-note returns put quantity back on the lots it left.
+// Supplier debit-note returns take it off the GRN lot. A rate line does neither.
+export function applyNoteStock(note, items, sharedItems, actorName) {
+  const books = openBooks(items || [], sharedItems || []);
+  const customerReturn = note && note.partyKind !== "supplier" && note.kind === "credit";
+  const supplierReturn = note && note.partyKind === "supplier" && note.kind === "debit";
+  for (const line of (note && note.lines) || []) {
+    if (!line || line.effect !== "return") continue;
+    const qty = round2(Number(line.qty) || 0);
+    if (!(qty > 0) || !books.findId(line.itemId)) continue;
+    if (customerReturn) {
+      books.updateId(line.itemId, (original) => {
+        if (Array.isArray(original.lots)) {
+          const restored = restoreLotsExact(original, qty, line.unitCostUsed, line.lotsUsed == null ? null : line.lotsUsed);
+          return stampItem(original, {
+            qty: restored.qty,
+            lots: restored.lots,
+            historyEntry: makeEntry({
+              type: "reversal",
+              direction: "in",
+              qty,
+              note: `Credit note ${note.number || "—"} — ${note.partyName || "customer"}`.replace(/\s+/g, " ").trim(),
+              by: actorName,
+              balance: restored.qty,
+              lotIds: restored.lotIds,
+            }),
+          });
+        }
+        const newQty = round2((original.qty || 0) + qty);
+        return stampItem(original, {
+          qty: newQty,
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "in",
+            qty,
+            note: `Credit note ${note.number || "—"} — ${note.partyName || "customer"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: newQty,
+          }),
+        });
+      });
+    } else if (supplierReturn) {
+      books.updateId(line.itemId, (original) => {
+        const taken = consumePreferringLot(original, line.lotId, qty);
+        return stampItem(original, {
+          qty: taken.newQty,
+          ...(taken.newLots != null ? { lots: taken.newLots } : {}),
+          historyEntry: makeEntry({
+            type: "out",
+            qty,
+            note: `Debit note ${note.number || "—"} — ${note.partyName || "supplier"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: taken.newQty,
+          }),
+        });
+      });
+    }
+  }
+  return {
     nextItems: books.state.items,
     nextSharedItems: books.state.shared,
     itemsChanged: books.state.itemsChanged,
