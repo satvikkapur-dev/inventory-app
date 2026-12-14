@@ -1,5 +1,23 @@
 import { useState, useEffect, useMemo } from "react";
-import { doc, onSnapshot, setDoc, getDoc } from "firebase/firestore";
+import { doc, onSnapshot, setDoc, getDoc, writeBatch } from "firebase/firestore";
+import {
+  DEFAULT_OVERHEAD_PERCENT,
+  GST_RATE,
+  applyBatchStock,
+  applyFinishedGoodDelta,
+  avgCostOf,
+  collapseEditHistory,
+  computeLaborCost,
+  editBatchStock,
+  historyQtyPrefix,
+  latestPurchasePrice,
+  listChanged,
+  normName,
+  reverseBatchStock,
+  round2,
+  stockIn,
+  stockOut,
+} from "./stock";
 import { onAuthStateChanged, signInAnonymously } from "firebase/auth";
 import { db, auth } from "./firebase";
 import {
@@ -41,8 +59,6 @@ const BRANDS = {
 
 const CATEGORIES = ["Raw material", "Packaging", "Finished good"];
 const UNITS = ["g", "kg", "ml", "L", "units", "drums", "cartons"];
-const DEFAULT_OVERHEAD_PERCENT = 15;
-const GST_RATE = 0.18;
 const SECRETARY_WEBHOOK_URL =
   import.meta.env.VITE_SECRETARY_WEBHOOK_URL || "https://hook.eu1.make.com/m9bnpoy9pomx5l87uv2g8kkgkze78858";
 
@@ -90,21 +106,6 @@ function fmtDate(iso) {
   const d = new Date(iso);
   return d.toLocaleDateString(undefined, { day: "numeric", month: "short" }) + " · " +
     d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-}
-
-// Normalizes a product/item name for matching: trims, lowercases, and
-// collapses any run of internal whitespace to a single space, so
-// "Antitack AT-30" and "Antitack  AT-30" (extra space) match as the same
-// product instead of silently becoming two different stock lines.
-function normName(s) {
-  return (s || "").trim().toLowerCase().replace(/\s+/g, " ");
-}
-
-// Rounds a stock/production quantity to 2 decimal places to stop floating
-// point arithmetic (repeated add/subtract across sales, production,
-// samples) from drifting numbers out to long decimal tails.
-function round2(n) {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
 // Formats a quantity for display: rounds to 2dp and strips trailing zeros
@@ -463,7 +464,7 @@ function buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canVie
         : "–";
       return `
         <tr>
-          <td>Lot ${l.lotNumber}</td>
+          <td>${l.label || `Lot ${l.lotNumber}`}</td>
           <td>${fmtDate(l.date)}</td>
           <td class="num">₹${l.price}/${item.unit}</td>
           <td>${usedLines}</td>
@@ -493,7 +494,7 @@ function buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canVie
       <tr>
         <td>${fmtDate(h.date)}</td>
         <td>${h.note || h.type}</td>
-        <td class="num">${h.type === "out" ? "−" : h.type === "in" ? "+" : ""}${fmtQty(h.qty)}${item.unit}</td>
+        <td class="num">${historyQtyPrefix(h)}${h.type === "edit" ? "—" : fmtQty(h.qty)}${item.unit}${h.negative ? " (negative)" : ""}</td>
         <td class="num">${h.balance != null ? `${fmtQty(h.balance)}${item.unit}` : "–"}</td>
         <td>${h.by || "–"}${canViewCosting && h.priceNote ? ` · ${h.priceNote}` : ""}</td>
       </tr>`)
@@ -546,7 +547,7 @@ function buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canVie
 
   <table class="meta">
     <tr><td class="label">Category</td><td class="value">${item.category}</td></tr>
-    <tr><td class="label">Current Stock</td><td class="value">${fmtQty(item.qty)}${item.unit}</td></tr>
+    <tr><td class="label">Current Stock</td><td class="value">${fmtQty(item.qty)}${item.unit}${item.qty < 0 ? " (negative)" : ""}</td></tr>
     <tr><td class="label">Reorder Point</td><td class="value">${item.threshold}${item.unit}</td></tr>
     <tr><td class="label">Status</td><td class="value"><span class="status ${low ? "fail" : "pass"}">${low ? "LOW STOCK" : "OK"}</span></td></tr>
     ${item.supplier?.name ? `<tr><td class="label">Supplier</td><td class="value">${item.supplier.name}${item.supplier.contact ? ` (${item.supplier.contact})` : ""}</td></tr>` : ""}
@@ -588,341 +589,6 @@ function todayStr() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function avgCostOf(item) {
-  if (item.lots && item.lots.length > 0) {
-    const totalQty = item.lots.reduce((s, l) => s + l.qty, 0);
-    const totalCost = item.lots.reduce((s, l) => s + l.qty * l.price, 0);
-    return totalQty > 0 ? totalCost / totalQty : 0;
-  }
-  return item.costPerUnit || 0;
-}
-
-// FIFO-consumes qtyNeeded from lots. Lots are never dropped from the
-// array once exhausted (qty just reaches 0) — a lot is a permanent
-// record of a purchase, not just "whatever stock is left", so it stays
-// visible (and keeps its consumption breakdown) after it's used up.
-function consumeLotsFIFO(lots, qtyNeeded) {
-  let remaining = qtyNeeded;
-  let cost = 0;
-  const newLots = [];
-  const breakdown = []; // [{ lotId, qty }] — exactly what was drawn from each lot, FIFO order
-  for (const lot of lots) {
-    if (remaining <= 0) {
-      newLots.push(lot);
-      continue;
-    }
-    if (lot.qty <= remaining) {
-      cost += lot.qty * lot.price;
-      breakdown.push({ lotId: lot.id, qty: lot.qty });
-      remaining -= lot.qty;
-      newLots.push({ ...lot, qty: 0 });
-    } else {
-      cost += remaining * lot.price;
-      breakdown.push({ lotId: lot.id, qty: remaining });
-      newLots.push({ ...lot, qty: round2(lot.qty - remaining) });
-      remaining = 0;
-    }
-  }
-  return { cost, remainingLots: newLots, shortfall: round2(Math.max(0, remaining)), breakdown };
-}
-
-function consumeMaterial(item, qtyNeeded) {
-  if (item.lots && item.lots.length > 0) {
-    const { cost, remainingLots, shortfall, breakdown } = consumeLotsFIFO(item.lots, qtyNeeded);
-    const consumedQty = qtyNeeded - shortfall;
-    return {
-      cost,
-      newQty: round2(Math.max(0, item.qty - consumedQty)),
-      newLots: remainingLots,
-      unitCostUsed: consumedQty > 0 ? cost / consumedQty : 0,
-      lotsUsed: breakdown,
-    };
-  }
-  const cpu = item.costPerUnit || 0;
-  return {
-    cost: qtyNeeded * cpu,
-    newQty: round2(Math.max(0, item.qty - qtyNeeded)),
-    newLots: item.lots || [],
-    unitCostUsed: cpu,
-    lotsUsed: [],
-  };
-}
-
-function addStockInLot(item, qty, price) {
-  if (item.category !== "Raw material") {
-    return { qty: round2(item.qty + qty), lots: item.lots || null };
-  }
-  const hasLots = item.lots && item.lots.length > 0;
-
-  // No lot tracking yet and no price given now — just bump the flat qty.
-  // (Fabricating a lots array here would silently discard the item's
-  // existing untracked quantity, since consumers derive qty from lots
-  // once any exist.)
-  if (!hasLots && !price) {
-    return { qty: round2(item.qty + qty), lots: item.lots || null };
-  }
-
-  let lots = item.lots ? [...item.lots] : [];
-  if (!hasLots) {
-    // Starting lot tracking now — carry the existing untracked qty
-    // forward as a lot at its known flat cost (0 only if that was never
-    // set either), so it isn't valued at ₹0 once lots become the source
-    // of truth for this item's cost.
-    if (item.qty > 0) lots.push({ id: uid(), qty: item.qty, price: item.costPerUnit || 0, date: new Date().toISOString() });
-  }
-  if (price) {
-    lots.push({ id: uid(), qty, price: Number(price), date: new Date().toISOString() });
-  } else {
-    const last = { ...lots[lots.length - 1] };
-    last.qty = round2(last.qty + qty);
-    lots[lots.length - 1] = last;
-  }
-  const newQty = round2(lots.reduce((s, l) => s + l.qty, 0));
-  return { qty: newQty, lots };
-}
-
-// Undoes a FIFO consumption exactly, by restoring qty to the specific lots
-// it came from (lotsUsed, as recorded by consumeMaterial at the time) —
-// rather than lumping the whole reversed quantity into one new blended-cost
-// lot. Falls back to the old blended-lot behavior when there's nothing
-// precise to restore: lotsUsed is empty/missing (batches logged before this
-// tracking existed, or a non-lot-tracked item/container), or a lot it
-// references was since deleted via Edit item.
-function restoreLotsExact(item, qty, unitCostUsed, lotsUsed) {
-  if (!lotsUsed || lotsUsed.length === 0 || !item.lots || item.lots.length === 0) {
-    return addStockInLot(item, qty, unitCostUsed || "");
-  }
-  let matchedQty = 0;
-  const lots = item.lots.map((l) => {
-    const used = lotsUsed.find((u) => u.lotId === l.id);
-    if (!used) return l;
-    matchedQty = round2(matchedQty + used.qty);
-    return { ...l, qty: round2(l.qty + used.qty) };
-  });
-  const leftover = round2(qty - matchedQty);
-  if (leftover > 0) {
-    // Some of what was consumed came from a lot that no longer exists —
-    // restore that part as its own lot rather than dropping it.
-    const { qty: bumpedQty, lots: bumpedLots } = addStockInLot({ ...item, lots }, leftover, unitCostUsed || "");
-    return { qty: bumpedQty, lots: bumpedLots };
-  }
-  return { qty: round2(lots.reduce((s, l) => s + l.qty, 0)), lots };
-}
-
-// Labor/overhead for a batch, either as a percentage of its material cost
-// or a flat ₹/kg of output — whichever the batch was logged with. Batches
-// from before this was configurable have neither field set, so they fall
-// back to the old fixed 15% behavior rather than silently recosting.
-function computeLaborCost(batch, materialCost) {
-  if (batch.overheadMode === "perKg") {
-    return (batch.overheadValue || 0) * (batch.outputQty || 0);
-  }
-  const percent = batch.overheadValue != null ? batch.overheadValue : DEFAULT_OVERHEAD_PERCENT;
-  return materialCost * (percent / 100);
-}
-
-// Applies a production batch's stock effects (consumes raw materials +
-// container, produces the finished good) against plain items/sharedItems
-// arrays and returns the updated arrays plus the finalized batch record
-// (with real unit costs and costing filled in). Pure — callers persist the
-// result. actorName attributes the resulting stock-movement history entries
-// (separate from batch.by, which is who logged/owns the batch record).
-function applyBatchStock(batch, items, sharedItems, actorName, editTag) {
-  let materialCost = 0;
-  const finalMaterials = [];
-  let nextItems = [...items];
-  let nextSharedItems = [...sharedItems];
-
-  for (const m of batch.materials) {
-    const inBrandIdx = nextItems.findIndex((i) => i.id === m.itemId);
-    const inSharedIdx = nextSharedItems.findIndex((i) => i.id === m.itemId);
-    const list = inBrandIdx >= 0 ? nextItems : inSharedIdx >= 0 ? nextSharedItems : null;
-    const idx = inBrandIdx >= 0 ? inBrandIdx : inSharedIdx;
-    if (!list || idx < 0) continue;
-
-    const original = list[idx];
-    const { cost, newQty, newLots, unitCostUsed, lotsUsed } = consumeMaterial(original, m.qty);
-    materialCost += cost;
-    finalMaterials.push({ ...m, unitCostUsed, lotsUsed });
-
-    const updatedItem = {
-      ...original,
-      qty: newQty,
-      lots: newLots,
-      history: [
-        { id: uid(), type: "out", qty: m.qty, date: new Date().toISOString(), note: `Used in batch ${batch.batchNumber} (${batch.productName})`, priceNote: unitCostUsed ? `₹${unitCostUsed.toFixed(2)}/${m.unit}` : null, by: actorName, balance: newQty, editTag },
-        ...original.history,
-      ],
-    };
-    if (inBrandIdx >= 0) nextItems[idx] = updatedItem;
-    else nextSharedItems[idx] = updatedItem;
-  }
-
-  let containerUsed = null;
-  if (batch.containerId) {
-    const inBrandIdx = nextItems.findIndex((i) => i.id === batch.containerId);
-    const inSharedIdx = nextSharedItems.findIndex((i) => i.id === batch.containerId);
-    const list = inBrandIdx >= 0 ? nextItems : inSharedIdx >= 0 ? nextSharedItems : null;
-    const idx = inBrandIdx >= 0 ? inBrandIdx : inSharedIdx;
-    if (list && idx >= 0) {
-      const original = list[idx];
-      const capacityKg = original.capacityKg || 1;
-      const unitsUsed = Math.ceil(batch.outputQty / capacityKg);
-      const { cost, newQty, newLots, unitCostUsed } = consumeMaterial(original, unitsUsed);
-      containerUsed = { itemId: original.id, itemName: original.name, unitsUsed, capacityKg, unitCostUsed, cost };
-
-      const updatedContainer = {
-        ...original,
-        qty: newQty,
-        lots: newLots,
-        history: [
-          { id: uid(), type: "out", qty: unitsUsed, date: new Date().toISOString(), note: `Used as container for batch ${batch.batchNumber} (${batch.productName})`, priceNote: unitCostUsed ? `₹${unitCostUsed.toFixed(2)}/unit` : null, by: actorName, balance: newQty, editTag },
-          ...original.history,
-        ],
-      };
-      if (inBrandIdx >= 0) nextItems[idx] = updatedContainer;
-      else nextSharedItems[idx] = updatedContainer;
-    }
-  }
-
-  const laborCost = computeLaborCost(batch, materialCost);
-  const canCost = containerUsed ? containerUsed.cost : 0;
-  const totalCost = materialCost + laborCost + canCost;
-  const costPerKg = batch.outputQty > 0 ? totalCost / batch.outputQty : 0;
-  const gstAmount = totalCost * GST_RATE;
-  const costPerKgWithGst = batch.outputQty > 0 ? (totalCost + gstAmount) / batch.outputQty : 0;
-
-  const finalBatch = {
-    ...batch,
-    materials: finalMaterials,
-    containerUsed,
-    costing: { materialCost, laborCost, canCost, totalCost, costPerKg, gstAmount, costPerKgWithGst },
-  };
-
-  const existingFG = nextItems.find(
-    (i) => i.category === "Finished good" && normName(i.name) === normName(batch.productName)
-  );
-
-  if (existingFG) {
-    nextItems = nextItems.map((i) => {
-      if (i.id !== existingFG.id) return i;
-      const newQty = round2(i.qty + batch.outputQty);
-      return {
-        ...i,
-        qty: newQty,
-        history: [
-          { id: uid(), type: "in", qty: batch.outputQty, date: new Date().toISOString(), note: `Produced — batch ${batch.batchNumber}`, by: actorName, balance: newQty, editTag },
-          ...i.history,
-        ],
-      };
-    });
-  } else {
-    nextItems = [
-      {
-        id: uid(),
-        name: batch.productName,
-        category: "Finished good",
-        qty: batch.outputQty,
-        unit: batch.outputUnit,
-        threshold: 0,
-        supplier: { name: "", contact: "", leadTime: null },
-        history: [
-          { id: uid(), type: "in", qty: batch.outputQty, date: new Date().toISOString(), note: `Produced — batch ${batch.batchNumber}`, by: actorName, balance: batch.outputQty, editTag },
-        ],
-      },
-      ...nextItems,
-    ];
-  }
-
-  return { finalBatch, nextItems, nextSharedItems };
-}
-
-// Reverses a production batch's stock effects (restores consumed materials +
-// container, un-produces the finished good) against plain items/sharedItems
-// arrays. Pure — callers persist the result. Used for both deleting a batch
-// and editing one (reverse the old version, then applyBatchStock the new).
-function reverseBatchStock(batch, items, sharedItems, actorName, editTag) {
-  let nextItems = [...items];
-  let nextSharedItems = [...sharedItems];
-
-  const restoreConsumed = (itemId, qty, unitCostUsed, lotsUsed) => {
-    const inBrandIdx = nextItems.findIndex((i) => i.id === itemId);
-    const inSharedIdx = nextSharedItems.findIndex((i) => i.id === itemId);
-    const list = inBrandIdx >= 0 ? nextItems : inSharedIdx >= 0 ? nextSharedItems : null;
-    const idx = inBrandIdx >= 0 ? inBrandIdx : inSharedIdx;
-    if (!list || idx < 0) return;
-
-    const original = list[idx];
-    const { qty: newQty, lots: newLots } = restoreLotsExact(original, qty, unitCostUsed, lotsUsed);
-    const updated = {
-      ...original,
-      qty: newQty,
-      lots: newLots,
-      history: [
-        { id: uid(), type: "in", qty, date: new Date().toISOString(), note: `Reversed — batch ${batch.batchNumber} (${batch.productName})`, by: actorName, balance: newQty, editTag },
-        ...original.history,
-      ],
-    };
-    if (inBrandIdx >= 0) nextItems[idx] = updated;
-    else nextSharedItems[idx] = updated;
-  };
-
-  (batch.materials || []).forEach((m) => restoreConsumed(m.itemId, m.qty, m.unitCostUsed, m.lotsUsed));
-  if (batch.containerUsed) restoreConsumed(batch.containerUsed.itemId, batch.containerUsed.unitsUsed, batch.containerUsed.unitCostUsed, null);
-
-  const fgIdx = nextItems.findIndex(
-    (i) => i.category === "Finished good" && normName(i.name) === normName(batch.productName)
-  );
-  if (fgIdx >= 0) {
-    const fg = nextItems[fgIdx];
-    // Deliberately not floored at 0: this reversal is always immediately
-    // followed by re-applying a batch's (possibly edited) output on top of
-    // it. If some of the original output was already sold before the edit,
-    // flooring here would silently discard that deficit and the reapply
-    // step would manufacture phantom stock that doesn't physically exist.
-    // Letting it go negative here means the paired apply nets out to the
-    // correct true remaining quantity instead.
-    const fgNewQty = round2(fg.qty - batch.outputQty);
-    nextItems[fgIdx] = {
-      ...fg,
-      qty: fgNewQty,
-      history: [
-        { id: uid(), type: "out", qty: batch.outputQty, date: new Date().toISOString(), note: `Reversed — batch ${batch.batchNumber}`, by: actorName, balance: fgNewQty, editTag },
-        ...fg.history,
-      ],
-    };
-  }
-
-  return { nextItems, nextSharedItems };
-}
-
-// Editing a batch reverses its old stock effects then reapplies the edited
-// version, which normally leaves two history lines per touched item (a
-// "Reversed" and a fresh "Used"/"Produced") even when nothing about that
-// item actually changed. Collapses any pair of entries tagged with the same
-// editTag into one net "Adjusted" entry, so the log reads as one real
-// change instead of edit-mechanics noise.
-function collapseEditHistory(list, editTag, noteSuffix) {
-  return list.map((item) => {
-    if (item.history.length < 2) return item;
-    const [top, second, ...rest] = item.history;
-    if (top.editTag !== editTag || second.editTag !== editTag) return item;
-    const signed = (e) => (e.type === "in" ? e.qty : -e.qty);
-    const net = round2(signed(top) + signed(second));
-    if (net === 0) return { ...item, history: rest };
-    const merged = {
-      id: uid(),
-      type: net > 0 ? "in" : "out",
-      qty: Math.abs(net),
-      date: top.date,
-      note: `Adjusted — ${noteSuffix} (edited)`,
-      by: top.by,
-      balance: top.balance,
-    };
-    return { ...item, history: [merged, ...rest] };
-  });
-}
-
 function Wordmark({ size = "text-lg" }) {
   return (
     <span className={`font-bold tracking-tight ${size}`} style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
@@ -952,8 +618,9 @@ function useInventory(brand) {
     return () => unsub();
   }, [brand]);
 
-  const save = async (next) => {
+  const save = async (next, opts) => {
     setItems(next);
+    if (opts && opts.persist === false) return;
     try {
       await setDoc(doc(db, "inventory", brand), { items: sanitize(next) });
     } catch (e) {
@@ -985,8 +652,9 @@ function useSharedInventory() {
     return () => unsub();
   }, []);
 
-  const save = async (next) => {
+  const save = async (next, opts) => {
     setItems(next);
+    if (opts && opts.persist === false) return;
     try {
       await setDoc(doc(db, "inventory", "shared"), { items: sanitize(next) });
     } catch (e) {
@@ -1008,8 +676,9 @@ function useProduction(brand) {
     return () => unsub();
   }, [brand]);
 
-  const save = async (next) => {
+  const save = async (next, opts) => {
     setBatches(next);
+    if (opts && opts.persist === false) return;
     try {
       await setDoc(doc(db, "production", brand), { batches: sanitize(next) });
     } catch (e) {
@@ -1031,8 +700,9 @@ function useSales(brand) {
     return () => unsub();
   }, [brand]);
 
-  const save = async (next) => {
+  const save = async (next, opts) => {
     setSales(next);
+    if (opts && opts.persist === false) return;
     try {
       await setDoc(doc(db, "sales", brand), { sales: sanitize(next) });
     } catch (e) {
@@ -1272,6 +942,7 @@ function ItemForm({ accent, name, canEnterPrice, onAdd, onClose }) {
       threshold: Number(threshold),
       shared,
       costPerUnit: price,
+      ...(isRaw && price > 0 ? { lastPurchase: { price, date: new Date().toISOString() } } : {}),
       capacityKg: isPackaging && capacityKg ? Number(capacityKg) : null,
       lots: isRaw && price ? [{ id: uid(), qty: q, price, date: new Date().toISOString() }] : null,
       supplier: {
@@ -1479,9 +1150,18 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
 
 function MovementRow({ h, showItem, canViewCosting, unit }) {
   const u = unit || h.unit || "";
-  const icon = h.type === "in" ? ArrowDownCircle : h.type === "out" ? ArrowUpCircle : Truck;
-  const color = h.type === "in" ? "#2E9E5B" : h.type === "out" ? "#D1453B" : "#3E8E86";
-  const Icon = icon;
+  const inbound = h.type === "in" || (h.type === "reversal" && h.direction !== "out");
+  const outbound = h.type === "out" || (h.type === "reversal" && h.direction === "out");
+  const Icon = h.type === "reversal" ? RotateCcw : h.type === "edit" ? Pencil : inbound ? ArrowDownCircle : outbound ? ArrowUpCircle : Truck;
+  const color = h.negative || (h.balance != null && h.balance < 0)
+    ? "#D1453B"
+    : h.type === "reversal"
+      ? "#A8672A"
+      : inbound
+        ? "#2E9E5B"
+        : outbound
+          ? "#D1453B"
+          : "#3E8E86";
   return (
     <div className="flex items-center gap-2 py-1.5">
       <Icon size={13} style={{ color }} className="shrink-0" />
@@ -1490,6 +1170,7 @@ function MovementRow({ h, showItem, canViewCosting, unit }) {
           {showItem && <span className="text-zinc-800 font-medium">{showItem} · </span>}
           {h.note || h.type}
           {canViewCosting && h.priceNote ? ` · ${h.priceNote}` : ""}
+          {h.negative ? " · negative" : ""}
         </div>
         <div className="text-[10px] text-zinc-400 flex items-center gap-1">
           <User size={9} /> {h.by || "Unknown"} · {fmtDate(h.date)}
@@ -1497,10 +1178,10 @@ function MovementRow({ h, showItem, canViewCosting, unit }) {
       </div>
       <div className="text-right shrink-0">
         <div className="mono-font text-xs" style={{ color }}>
-          {h.type === "out" ? "−" : h.type === "in" ? "+" : ""}{fmtQty(h.qty)}{u}
+          {historyQtyPrefix(h)}{h.type === "edit" ? "—" : fmtQty(h.qty)}{u}
         </div>
         {h.balance != null && (
-          <div className="mono-font text-[10px] text-zinc-400">→ {fmtQty(h.balance)}{u}</div>
+          <div className="mono-font text-[10px]" style={{ color: h.balance < 0 ? "#D1453B" : "#A1A1AA" }}>→ {fmtQty(h.balance)}{u}</div>
         )}
       </div>
     </div>
@@ -1512,6 +1193,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
   const [activeAction, setActiveAction] = useState(null);
   const [moveQty, setMoveQty] = useState("");
   const [lotPrice, setLotPrice] = useState("");
+  const [moveError, setMoveError] = useState("");
   const [editing, setEditing] = useState(false);
   const [renamingName, setRenamingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(item.name);
@@ -1544,6 +1226,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
       return {
         ...lot,
         lotNumber: idx + 1,
+        label: lot.kind === "reversal-restore" ? "Reversal restore" : `Lot ${idx + 1}`,
         usedByBatch: Array.from(usedByBatch.entries()).map(([batchNumber, qty]) => ({ batchNumber, qty })),
       };
     });
@@ -1585,26 +1268,19 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
   const move = (type) => {
     const q = Number(moveQty);
     if (!q || q <= 0) return;
+    setMoveError("");
 
     if (type === "in") {
-      const { qty: newQty, lots: newLots } = addStockInLot(item, q, canEnterPrice ? lotPrice : "");
-      const priceNote = canViewCosting && lotPrice ? `₹${lotPrice}/${item.unit} (new lot)` : null;
-      onUpdate({
-        ...item,
-        qty: newQty,
-        lots: newLots,
-        costPerUnit: newLots ? avgCostOf({ ...item, lots: newLots }) : (item.costPerUnit || 0),
-        history: [{ id: uid(), type, qty: q, date: new Date().toISOString(), note: "Stock in", priceNote, by: name, balance: newQty }, ...item.history],
-      });
+      const result = stockIn(item, q, lotPrice, { canEnterPrice, canViewCosting, by: name });
+      if (!result.ok) {
+        setMoveError(result.reason === "no-rate"
+          ? "No purchase price on file. Someone with price access needs to stock this in."
+          : "Enter a price for this raw-material stock-in.");
+        return;
+      }
+      onUpdate(result.item);
     } else {
-      const { newQty, newLots, unitCostUsed } = consumeMaterial(item, q);
-      const priceNote = canViewCosting && unitCostUsed ? `₹${unitCostUsed.toFixed(2)}/${item.unit} (FIFO)` : null;
-      onUpdate({
-        ...item,
-        qty: newQty,
-        lots: newLots,
-        history: [{ id: uid(), type, qty: q, date: new Date().toISOString(), note: "Stock out", priceNote, by: name, balance: newQty }, ...item.history],
-      });
+      onUpdate(stockOut(item, q, { by: name, canViewCosting }));
     }
     setMoveQty("");
     setLotPrice("");
@@ -1630,10 +1306,12 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
       setActiveAction(null);
       setMoveQty("");
       setLotPrice("");
+      setMoveError("");
     } else {
       setActiveAction(action);
       setMoveQty("");
       setLotPrice("");
+      setMoveError("");
     }
   };
 
@@ -1666,15 +1344,21 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
             )}
           </div>
         </div>
-        <span className="mono-font text-xs shrink-0" style={{ color: low ? "#D1453B" : "#27292E" }}>
+        <span className="mono-font text-xs shrink-0" style={{ color: item.qty < 0 || low ? "#D1453B" : "#27292E" }}>
           {fmtQty(item.qty)}{item.unit}
+          {item.qty < 0 && <span className="ml-1 text-[9px] font-semibold">NEG</span>}
         </span>
         {open ? <ChevronUp size={16} className="text-zinc-400" /> : <ChevronDown size={16} className="text-zinc-400" />}
       </button>
 
       {open && (
         <div className="px-3.5 pb-3.5" style={{ borderTop: "1px solid #00000010" }}>
-          {low && (
+          {item.qty < 0 && (
+            <div className="flex items-center gap-1.5 mt-3 mb-1 text-[11px]" style={{ color: "#D1453B" }}>
+              <AlertTriangle size={11} /> Negative stock — the shortage stays on the balance
+            </div>
+          )}
+          {low && item.qty >= 0 && (
             <div className="flex items-center gap-1.5 mt-3 mb-1 text-[11px]" style={{ color: "#D1453B" }}>
               <AlertTriangle size={11} /> Below reorder point ({item.threshold}{item.unit})
             </div>
@@ -1701,7 +1385,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
                   {visibleLots.map((l) => (
                     <div key={l.id} className="text-xs">
                       <div className="flex justify-between items-baseline">
-                        <span className="font-medium text-zinc-800">Lot {l.lotNumber}</span>
+                        <span className="font-medium text-zinc-800">{l.label}</span>
                         <span className="text-[10px] text-zinc-400">{fmtDate(l.date)}</span>
                       </div>
                       <div className="flex justify-between text-zinc-500 mt-0.5">
@@ -1814,15 +1498,23 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
               </div>
               {activeAction === "in" && canEnterPrice && item.category === "Raw material" && (
                 <input
-                  placeholder={`Price for this lot, ₹/${item.unit} (blank = adds to most recent lot)`}
+                  placeholder={`Price for this lot, ₹/${item.unit} (required)`}
                   type="number"
                   inputMode="decimal"
                   value={lotPrice}
-                  onChange={(e) => setLotPrice(e.target.value)}
+                  onChange={(e) => { setLotPrice(e.target.value); setMoveError(""); }}
                   onKeyDown={(e) => e.key === "Enter" && move("in")}
                   className={inputCls}
                 />
               )}
+              {activeAction === "in" && !canEnterPrice && item.category === "Raw material" && (
+                <p className="text-[10px] text-zinc-500">
+                  {latestPurchasePrice(item)
+                    ? `Recorded as a new lot at the last purchase rate, ₹${latestPurchasePrice(item)}/${item.unit}.`
+                    : "No purchase price on file. Someone with price access needs to stock this in."}
+                </p>
+              )}
+              {moveError && <p className="text-[10px]" style={{ color: "#D1453B" }}>{moveError}</p>}
             </div>
           )}
 
@@ -2795,7 +2487,7 @@ function SalesCard({ sale, accent, isBoss, canEditSales, onEdit, onDelete }) {
             )}
             {isBoss && (
               <button onClick={() => onDelete(sale.id)} className="flex items-center gap-1.5 text-xs text-zinc-400">
-                <Trash2 size={12} /> Remove log entry (stock changes stay as-is)
+                <Trash2 size={12} /> Remove log entry (restores stock)
               </button>
             )}
           </div>
@@ -3488,7 +3180,7 @@ function topNWithOther(map, limit = 6) {
 
 function Dashboard({ meta, items, batches, sales, canViewCosting }) {
   const [profitView, setProfitView] = useState("revenue"); // revenue | profit
-  const lowStockItems = items.filter((i) => i.qty <= i.threshold && !(i.category === "Finished good" && i.qty <= 0));
+  const lowStockItems = items.filter((i) => i.qty <= i.threshold && !(i.category === "Finished good" && round2(i.qty) === 0));
   const rawCount = items.filter((i) => i.category === "Raw material").length;
   const packCount = items.filter((i) => i.category === "Packaging").length;
   const fgCount = items.filter((i) => i.category === "Finished good").length;
@@ -3779,7 +3471,7 @@ function CombinedDashboard({ brandsData, sharedItems, canViewCosting }) {
     () => [...brandsData.flatMap((b) => b.items), ...sharedItems],
     [brandsData, sharedItems]
   );
-  const lowStockItems = allItems.filter((i) => i.qty <= i.threshold && !(i.category === "Finished good" && i.qty <= 0));
+  const lowStockItems = allItems.filter((i) => i.qty <= i.threshold && !(i.category === "Finished good" && round2(i.qty) === 0));
   const rawCount = allItems.filter((i) => i.category === "Raw material").length;
   const packCount = allItems.filter((i) => i.category === "Packaging").length;
   const fgCount = allItems.filter((i) => i.category === "Finished good").length;
@@ -4152,8 +3844,9 @@ function StockListView({ brandsData, sharedItems, canViewCosting }) {
                         {canViewCosting && avg > 0 ? ` · ₹${avg.toFixed(2)}/${item.unit}` : ""}
                       </div>
                     </div>
-                    <span className="mono-font text-xs shrink-0" style={{ color: low ? "#D1453B" : "#27292E" }}>
+                    <span className="mono-font text-xs shrink-0" style={{ color: item.qty < 0 || low ? "#D1453B" : "#27292E" }}>
                       {fmtQty(item.qty)}{item.unit}
+                      {item.qty < 0 && <span className="ml-1 text-[9px] font-semibold">NEG</span>}
                     </span>
                   </div>
                 );
@@ -4408,7 +4101,7 @@ function AuthenticatedApp() {
   // Sold-out finished goods shouldn't show up anywhere in Items once they
   // hit 0 — they're just sold, not something needing action like a raw
   // material running low.
-  const isSoldOutFG = (i) => i.category === "Finished good" && i.qty <= 0;
+  const isSoldOutFG = (i) => i.category === "Finished good" && round2(i.qty) === 0;
   const lowStock = combined.filter((i) => i.qty <= i.threshold && !isSoldOutFG(i));
   const visible = filter === "All"
     ? combined.filter((i) => !isSoldOutFG(i))
@@ -4422,7 +4115,7 @@ function AuthenticatedApp() {
 
   const allHistory = useMemo(() => {
     const rows = [];
-    combined.forEach((i) => i.history.forEach((h) => rows.push({ ...h, itemName: i.name, unit: i.unit })));
+    combined.forEach((i) => (i.history || []).forEach((h) => rows.push({ ...h, itemName: i.name, unit: i.unit })));
     return rows.sort((a, b) => new Date(b.date) - new Date(a.date));
   }, [items, sharedItems]);
 
@@ -4517,11 +4210,48 @@ function AuthenticatedApp() {
   };
   const bulkAddItems = (newItems) => save([...newItems, ...items]);
 
+  // One Firestore writeBatch so a stock movement and its batch or sale
+  // record land together. Unchanged division or shared arrays are left
+  // unwritten. inventory/shared is still a whole-document replace when it
+  // does change.
+  const commitDocs = async (parts) => {
+    const wb = writeBatch(db);
+    let ops = 0;
+    if (parts.items && listChanged(items, parts.items)) {
+      save(parts.items, { persist: false });
+      wb.set(doc(db, "inventory", brand), { items: sanitize(parts.items) });
+      ops++;
+    }
+    if (parts.sharedItems && listChanged(sharedItems, parts.sharedItems)) {
+      saveShared(parts.sharedItems, { persist: false });
+      wb.set(doc(db, "inventory", "shared"), { items: sanitize(parts.sharedItems) });
+      ops++;
+    }
+    if (parts.batches) {
+      saveBatches(parts.batches, { persist: false });
+      wb.set(doc(db, "production", brand), { batches: sanitize(parts.batches) });
+      ops++;
+    }
+    if (parts.sales) {
+      saveSales(parts.sales, { persist: false });
+      wb.set(doc(db, "sales", brand), { sales: sanitize(parts.sales) });
+      ops++;
+    }
+    if (!ops) return;
+    try {
+      await wb.commit();
+    } catch (e) {
+      console.error("Failed to commit Firestore batch", e);
+    }
+  };
+
   const logProduction = (batch) => {
     const { finalBatch, nextItems, nextSharedItems } = applyBatchStock(batch, items, sharedItems, batch.by);
-    save(nextItems);
-    saveShared(nextSharedItems);
-    saveBatches([finalBatch, ...batches]);
+    commitDocs({
+      items: nextItems,
+      sharedItems: nextSharedItems,
+      batches: [finalBatch, ...batches],
+    });
   };
 
   const deleteBatch = (id) => {
@@ -4531,30 +4261,29 @@ function AuthenticatedApp() {
     if (!window.confirm(`Remove batch ${batch.batchNumber} and reverse the stock it used/produced?`)) return;
 
     const { nextItems, nextSharedItems } = reverseBatchStock(batch, items, sharedItems, session.name);
-    save(nextItems);
-    saveShared(nextSharedItems);
-    saveBatches(batches.filter((b) => b.id !== id));
+    commitDocs({
+      items: nextItems,
+      sharedItems: nextSharedItems,
+      batches: batches.filter((b) => b.id !== id),
+    });
   };
 
-  // Edits an existing batch: reverses its old stock effects, then applies
-  // the edited version's effects (new materials/qty/container/output) on
-  // top of that — so quantities, materials, and cans can all change in one
-  // go without manual reconciliation.
+  // Edits an existing batch by the quantity difference only. Unchanged
+  // materials, cans, and output are not posted back onto stock.
   const updateBatch = (editedBatch) => {
     if (!canEditProduction) return;
     const original = batches.find((b) => b.id === editedBatch.id);
     if (!original) return;
 
     const editTag = uid();
-    const { nextItems: reversedItems, nextSharedItems: reversedShared } = reverseBatchStock(original, items, sharedItems, session.name, editTag);
-    const { finalBatch, nextItems: appliedItems, nextSharedItems: appliedShared } = applyBatchStock(editedBatch, reversedItems, reversedShared, session.name, editTag);
-    const nextItems = collapseEditHistory(appliedItems, editTag, `batch ${editedBatch.batchNumber}`);
-    const nextSharedItems = collapseEditHistory(appliedShared, editTag, `batch ${editedBatch.batchNumber}`);
+    const { finalBatch, nextItems, nextSharedItems } = editBatchStock(original, editedBatch, items, sharedItems, session.name, editTag);
     const finalBatchWithEditTrail = { ...finalBatch, editedBy: session.name, editedAt: new Date().toISOString() };
 
-    save(nextItems);
-    saveShared(nextSharedItems);
-    saveBatches(batches.map((b) => (b.id === editedBatch.id ? finalBatchWithEditTrail : b)));
+    commitDocs({
+      items: collapseEditHistory(nextItems, editTag, `batch ${editedBatch.batchNumber}`),
+      sharedItems: collapseEditHistory(nextSharedItems, editTag, `batch ${editedBatch.batchNumber}`),
+      batches: batches.map((b) => (b.id === editedBatch.id ? finalBatchWithEditTrail : b)),
+    });
   };
 
   // Corrects the recorded ₹/unit for a batch's materials after the fact
@@ -4584,81 +4313,80 @@ function AuthenticatedApp() {
     );
   };
 
+  const saleNote = (sale, reversed) => {
+    const who = sale.type === "sample" ? `sample to ${sale.customerName}` : `sale to ${sale.customerName}`;
+    return reversed ? `Reversed — ${who}` : (sale.type === "sample" ? `Sample issued to ${sale.customerName}` : `Sold to ${sale.customerName}`);
+  };
+
   const sellStock = (sale) => {
-    const inBrandIdx = items.findIndex((i) => i.id === sale.productId);
-    const inSharedIdx = sharedItems.findIndex((i) => i.id === sale.productId);
-
-    const applyDeduction = (product) => {
-      const newQty = round2(Math.max(0, product.qty - sale.qty));
-      return {
-        ...product,
-        qty: newQty,
-        history: [
-          { id: uid(), type: "out", qty: sale.qty, date: new Date().toISOString(), note: sale.type === "sample" ? `Sample issued to ${sale.customerName}` : `Sold to ${sale.customerName}`, by: sale.by, balance: newQty },
-          ...product.history,
-        ],
-      };
-    };
-
-    if (inBrandIdx >= 0) {
-      const nextItems = [...items];
-      nextItems[inBrandIdx] = applyDeduction(nextItems[inBrandIdx]);
-      save(nextItems);
-    } else if (inSharedIdx >= 0) {
-      const nextShared = [...sharedItems];
-      nextShared[inSharedIdx] = applyDeduction(nextShared[inSharedIdx]);
-      saveShared(nextShared);
-    }
-
-    saveSales([sale, ...sales]);
+    const moved = applyFinishedGoodDelta(items, sharedItems, {
+      productId: sale.productId,
+      productName: sale.productName,
+      delta: -sale.qty,
+      note: saleNote(sale, false),
+      by: sale.by,
+      refSale: sale.id,
+    });
+    commitDocs({
+      items: moved.items,
+      sharedItems: moved.sharedItems,
+      sales: [sale, ...sales],
+    });
   };
 
   const deleteSale = (id) => {
     if (!isBoss) return;
-    saveSales(sales.filter((s) => s.id !== id));
+    const sale = sales.find((s) => s.id === id);
+    if (!sale) return;
+    const restored = applyFinishedGoodDelta(items, sharedItems, {
+      productId: sale.productId,
+      productName: sale.productName,
+      delta: sale.qty,
+      note: saleNote(sale, true),
+      by: session.name,
+      reversal: true,
+      refSale: sale.id,
+    });
+    commitDocs({
+      items: restored.items,
+      sharedItems: restored.sharedItems,
+      sales: sales.filter((s) => s.id !== id),
+    });
   };
 
-  // Edits a sale/sample-issue: reverses the original deduction, applies the
-  // edited version's, and collapses any resulting double-entry on the same
-  // item into one net "Adjusted" line — the same reverse+reapply pattern
-  // used for editing a production batch, since the stock math is the same
-  // shape (and finished goods aren't lot-tracked, so no FIFO complexity).
+  // Edits a sale or sample issue. The restore is a reversal, the new
+  // deduction is not floored, and a zero net keeps one edit line.
   const updateSale = (editedSale) => {
     if (!isBoss && !canEditSales) return;
     const original = sales.find((s) => s.id === editedSale.id);
     if (!original) return;
 
     const editTag = uid();
-    const nextItems = [...items];
-    const nextShared = [...sharedItems];
-
-    const mutate = (productId, deltaQty, note) => {
-      const inBrandIdx = nextItems.findIndex((i) => i.id === productId);
-      const inSharedIdx = nextShared.findIndex((i) => i.id === productId);
-      const list = inBrandIdx >= 0 ? nextItems : inSharedIdx >= 0 ? nextShared : null;
-      const idx = inBrandIdx >= 0 ? inBrandIdx : inSharedIdx;
-      if (!list || idx < 0) return;
-      const current = list[idx];
-      const newQty = deltaQty >= 0 ? round2(current.qty + deltaQty) : round2(Math.max(0, current.qty + deltaQty));
-      const updated = {
-        ...current,
-        qty: newQty,
-        history: [
-          { id: uid(), type: deltaQty >= 0 ? "in" : "out", qty: Math.abs(deltaQty), date: new Date().toISOString(), note, by: session.name, balance: newQty, editTag },
-          ...current.history,
-        ],
-      };
-      if (inBrandIdx >= 0) nextItems[idx] = updated;
-      else nextShared[idx] = updated;
-    };
-
-    mutate(original.productId, original.qty, `Reversed — ${original.type === "sample" ? "sample to" : "sale to"} ${original.customerName}`);
-    mutate(editedSale.productId, -editedSale.qty, editedSale.type === "sample" ? `Sample issued to ${editedSale.customerName}` : `Sold to ${editedSale.customerName}`);
-
+    const reversed = applyFinishedGoodDelta(items, sharedItems, {
+      productId: original.productId,
+      productName: original.productName,
+      delta: original.qty,
+      note: saleNote(original, true),
+      by: session.name,
+      editTag,
+      reversal: true,
+      refSale: editedSale.id,
+    });
+    const applied = applyFinishedGoodDelta(reversed.items, reversed.sharedItems, {
+      productId: editedSale.productId,
+      productName: editedSale.productName,
+      delta: -editedSale.qty,
+      note: saleNote(editedSale, false),
+      by: session.name,
+      editTag,
+      refSale: editedSale.id,
+    });
     const noteSuffix = editedSale.type === "sample" ? `sample to ${editedSale.customerName}` : `sale to ${editedSale.customerName}`;
-    save(collapseEditHistory(nextItems, editTag, noteSuffix));
-    saveShared(collapseEditHistory(nextShared, editTag, noteSuffix));
-    saveSales(sales.map((s) => (s.id === editedSale.id ? { ...editedSale, editedBy: session.name, editedAt: new Date().toISOString() } : s)));
+    commitDocs({
+      items: collapseEditHistory(applied.items, editTag, noteSuffix),
+      sharedItems: collapseEditHistory(applied.sharedItems, editTag, noteSuffix),
+      sales: sales.map((s) => (s.id === editedSale.id ? { ...editedSale, editedBy: session.name, editedAt: new Date().toISOString() } : s)),
+    });
   };
 
   const downloadBackup = async () => {
@@ -4748,6 +4476,9 @@ function AuthenticatedApp() {
       })
     );
   };
+  // Incoming lab samples are not finished-goods stock, so removing one does
+  // not put product back. A sample issued from stock is a sales row
+  // (type "sample") and deleteSale restores that.
   const deleteSample = (id) => {
     if (!isBoss) return;
     saveSamples(samples.filter((s) => s.id !== id));
