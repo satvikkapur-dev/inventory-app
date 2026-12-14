@@ -4,13 +4,22 @@ import {
   addStockInLot,
   applyBatchStock,
   applyFinishedGoodDelta,
+  applyItemMerge,
+  applyPurchase,
   collapseEditHistory,
   consumeMaterial,
   editBatchStock,
+  flagQcAgainstRecipe,
+  ingredientPercents,
   latestPurchasePrice,
+  patchSharedItems,
+  previewItemMerge,
+  purchaseRateChange,
   restoreLotsExact,
   reverseBatchStock,
+  scaleRecipe,
   stockIn,
+  testsForBatch,
 } from "./stock.js";
 
 function raw(partial) {
@@ -399,4 +408,232 @@ test("collapse keeps a no-change line instead of dropping the pair", () => {
   assert.equal(net.history[0].qty, 2);
   assert.match(net.history[0].note, /^Adjusted —/);
   assert.equal(net.history.length, 2);
+});
+
+test("recipe scaling keeps the formula and converts g into kg for percent", () => {
+  const recipe = {
+    id: "rec-1",
+    version: 3,
+    standardBatchQty: 100,
+    standardBatchUnit: "kg",
+    processNotes: "Charge water first.",
+    ingredients: [
+      { itemId: "a", itemName: "Water", qty: 40, unit: "kg" },
+      { itemId: "b", itemName: "Resin", qty: 60, unit: "kg" },
+    ],
+  };
+  const scaled = scaleRecipe(recipe, 50);
+  assert.equal(scaled.ok, true);
+  assert.equal(scaled.recipeId, "rec-1");
+  assert.equal(scaled.recipeVersion, 3);
+  assert.equal(scaled.outputQty, 50);
+  assert.equal(scaled.lines[0].qty, 20);
+  assert.equal(scaled.lines[1].qty, 30);
+  assert.equal(scaled.lines[0].percent, 40);
+  assert.equal(scaled.lines[1].percent, 60);
+  assert.equal(scaled.processNotes, "Charge water first.");
+
+  const mixed = ingredientPercents([
+    { itemId: "g", qty: 500, unit: "g" },
+    { itemId: "kg", qty: 1, unit: "kg" },
+  ]);
+  assert.equal(mixed[0].percent, 33.33);
+  assert.equal(mixed[1].percent, 66.67);
+  assert.equal(scaleRecipe(recipe, 0).ok, false);
+});
+
+test("a purchase opens a priced lot and records lastPurchase without touching the previous lot", () => {
+  const item = raw({ id: "rm", qty: 20 });
+  const other = raw({ id: "other", name: "Other", qty: 3, lots: [{ id: "o", qty: 3, price: 2, date: "2024-01-01T00:00:00.000Z" }] });
+  const purchase = {
+    id: "pur-1",
+    supplierId: "sup-1",
+    supplierName: "Acme Chemicals",
+    invoiceNo: "INV-19",
+    date: "2026-12-01",
+    freight: 150,
+    lines: [
+      { itemId: "rm", itemName: "Slurry", qty: 5, unit: "kg", rate: 12, gstPercent: 18 },
+      { itemId: "missing", itemName: "Gone", qty: 1, unit: "kg", rate: 4, gstPercent: 18 },
+      { itemId: "other", itemName: "Other", qty: 2, rate: 0, gstPercent: 0 },
+    ],
+  };
+  const result = applyPurchase(purchase, [item, other], [], "Angad");
+  assert.equal(result.ok, true);
+  assert.equal(result.posted.length, 1);
+  assert.equal(result.skipped.length, 2);
+  const slurry = result.nextItems.find((i) => i.id === "rm");
+  assert.equal(slurry.lots.length, 3);
+  assert.equal(slurry.lots[0].qty, 10);
+  assert.equal(slurry.lots[0].price, 10);
+  assert.equal(slurry.lots[2].qty, 5);
+  assert.equal(slurry.lots[2].price, 12);
+  assert.equal(slurry.lots[2].kind, undefined);
+  assert.equal(slurry.qty, 25);
+  assert.equal(slurry.lastPurchase.price, 12);
+  assert.equal(slurry.lastPurchase.invoiceNo, "INV-19");
+  assert.equal(slurry.lastPurchase.supplierId, "sup-1");
+  assert.equal(slurry.history[0].type, "in");
+  assert.match(slurry.history[0].note, /^Purchase INV-19/);
+  assert.equal(latestPurchasePrice(slurry), 12);
+  const untouched = result.nextItems.find((i) => i.id === "other");
+  assert.equal(untouched, other);
+  assert.equal(result.itemsChanged, true);
+
+  const change = purchaseRateChange(slurry, [purchase, {
+    id: "pur-0",
+    date: "2026-11-01",
+    lines: [{ itemId: "rm", rate: 10 }],
+  }]);
+  assert.equal(change.latest, 12);
+  assert.equal(change.previous, 10);
+  assert.equal(change.jump, true);
+  const small = purchaseRateChange(slurry, [
+    { date: "2026-11-01", lines: [{ itemId: "rm", rate: 100 }] },
+    { date: "2026-12-01", lines: [{ itemId: "rm", rate: 104 }] },
+  ]);
+  assert.equal(small.jump, false);
+});
+
+test("merge moves qty, lots, history and references, then hides the duplicate", () => {
+  const keep = raw({
+    id: "keep",
+    name: "Resin",
+    qty: 10,
+    lots: [{ id: "k1", qty: 10, price: 5, date: "2024-01-01T00:00:00.000Z" }],
+    history: [{ id: "h1", type: "in", qty: 10, note: "Stock in" }],
+  });
+  const dup = raw({
+    id: "dup",
+    name: "Resin old",
+    qty: 4,
+    lots: [{ id: "d1", qty: 4, price: 8, date: "2024-06-01T00:00:00.000Z" }],
+    history: [{ id: "h2", type: "in", qty: 4, note: "Opening" }],
+  });
+  const batchDoc = {
+    id: "b1",
+    batchNumber: "AT-12",
+    productName: "AT30",
+    productId: "fg",
+    materials: [{ itemId: "dup", itemName: "Resin old", qty: 4, unit: "kg" }],
+    containerId: "dup",
+    containerUsed: { itemId: "dup", itemName: "Resin old", unitsUsed: 1 },
+  };
+  const sale = { id: "s1", customerName: "Plant", productId: "dup", productName: "Resin old", qty: 1 };
+  const recipe = {
+    id: "r1",
+    code: "AT30",
+    productId: "fg",
+    productName: "AT30",
+    ingredients: [{ itemId: "dup", itemName: "Resin old", qty: 60, unit: "kg" }],
+  };
+  const input = {
+    keepId: "keep",
+    duplicateIds: ["dup"],
+    items: [keep, dup],
+    sharedItems: [],
+    recordsByBrand: { urbnfettch: { batches: [batchDoc], sales: [sale], recipes: [recipe] } },
+    now: "2026-12-01T00:00:00.000Z",
+  };
+  const preview = previewItemMerge(input);
+  assert.equal(preview.ok, true);
+  assert.equal(preview.keep.qtyBefore, 10);
+  assert.equal(preview.keep.qtyAfter, 14);
+  assert.equal(preview.keep.lotsAfter, 2);
+  assert.equal(preview.duplicates[0].qty, 4);
+  assert.equal(preview.references.batches, 1);
+  assert.equal(preview.references.sales, 1);
+  assert.equal(preview.references.recipes, 1);
+  assert.equal(keep.qty, 10);
+  assert.equal(dup.merged, undefined);
+
+  const merged = applyItemMerge(input);
+  assert.equal(merged.ok, true);
+  const kept = merged.items.find((i) => i.id === "keep");
+  const hidden = merged.items.find((i) => i.id === "dup");
+  assert.equal(kept.qty, 14);
+  assert.equal(kept.lots.length, 2);
+  assert.equal(kept.lots[0].id, "k1");
+  assert.equal(kept.lots[0].qty, 10);
+  assert.equal(kept.lots[1].id, "d1");
+  assert.equal(kept.lots[1].qty, 4);
+  assert.equal(kept.lots[1].price, 8);
+  assert.equal(kept.history[0].note, "Merged stock from Resin old");
+  assert.equal(kept.history.some((h) => h.id === "h2" && h.mergedFrom === "dup"), true);
+  assert.equal(kept.history.some((h) => h.id === "h1"), true);
+  assert.equal(hidden.merged, true);
+  assert.equal(hidden.mergedInto, "keep");
+  assert.equal(hidden.qty, 0);
+  assert.equal(hidden.lots[0].qty, 0);
+  assert.equal(hidden.name, "Resin old");
+  const movedBatch = merged.recordsByBrand.urbnfettch.batches[0];
+  assert.equal(movedBatch.materials[0].itemId, "keep");
+  assert.equal(movedBatch.materials[0].itemName, "Resin");
+  assert.equal(movedBatch.containerId, "keep");
+  assert.equal(movedBatch.containerUsed.itemId, "keep");
+  assert.equal(movedBatch.productId, "fg");
+  assert.equal(merged.recordsByBrand.urbnfettch.sales[0].productId, "keep");
+  assert.equal(merged.recordsByBrand.urbnfettch.sales[0].productName, "Resin");
+  assert.equal(merged.recordsByBrand.urbnfettch.recipes[0].ingredients[0].itemId, "keep");
+  assert.equal(merged.recordsByBrand.urbnfettch.recipes[0].productId, "fg");
+  assert.equal(applyItemMerge({ ...input, duplicateIds: [] }).ok, false);
+});
+
+test("shared patch writes changed items and leaves another division's edit in place", () => {
+  const beforeA = { id: "a", name: "A", qty: 1 };
+  const beforeC = { id: "c", name: "C", qty: 3 };
+  const afterA = { id: "a", name: "A", qty: 9 };
+  const added = { id: "d", name: "D", qty: 4 };
+  const serverB = { id: "b", name: "B from homecare", qty: 7 };
+  const patched = patchSharedItems(
+    [beforeA, serverB, beforeC],
+    [beforeA, beforeC],
+    [afterA, beforeC, added]
+  );
+  assert.deepEqual(patched.map((item) => item.id), ["d", "a", "b", "c"]);
+  assert.equal(patched[1].qty, 9);
+  assert.equal(patched[2], serverB);
+  assert.equal(patched[3], beforeC);
+
+  const removed = patchSharedItems([beforeA, beforeC], [beforeA, beforeC], [beforeC]);
+  assert.deepEqual(removed.map((item) => item.id), ["c"]);
+});
+
+test("QC flags a result outside the recipe spec and a batch links by id", () => {
+  const recipe = {
+    qcSpecs: [
+      { name: "Viscosity", specMin: 70, specMax: 90, unit: "s", method: "B4 cup" },
+      { name: "pH", specMin: 7.5, specMax: 9 },
+    ],
+  };
+  const flagged = flagQcAgainstRecipe({
+    parameters: [
+      { name: "Viscosity", result: 95 },
+      { name: "pH", result: 8 },
+      { name: "Appearance", result: "Clear" },
+    ],
+  }, recipe);
+  assert.equal(flagged[0].recipeOutOfSpec, true);
+  assert.equal(flagged[0].recipeSpecMin, 70);
+  assert.equal(flagged[1].recipeOutOfSpec, false);
+  assert.equal(flagged[2].recipeOutOfSpec, null);
+
+  const batchDoc = { id: "batch-9", batchNumber: "AT-9", productId: "fg", productName: "AT30" };
+  const tests = [
+    { id: "t1", batchId: "batch-9", batchNumber: "WRONG", productName: "Other" },
+    { id: "t2", batchNumber: "AT-9", productName: "AT30" },
+    { id: "t3", batchNumber: "AT-9", productId: "other", productName: "AT30" },
+  ];
+  const linked = testsForBatch(tests, batchDoc).map((test) => test.id);
+  assert.deepEqual(linked, ["t1", "t2"]);
+});
+
+test("logging a batch stores output on the chosen finished-good id", () => {
+  const item = raw();
+  const applied = applyBatchStock(batch({ productId: "fg-new", productName: "AT40", outputQty: 10 }), [item], [], "Angad");
+  const created = applied.nextItems.find((i) => i.id === "fg-new");
+  assert.equal(created.name, "AT40");
+  assert.equal(created.category, "Finished good");
+  assert.equal(created.qty, 10);
+  assert.equal(applied.finalBatch.productName, "AT40");
 });

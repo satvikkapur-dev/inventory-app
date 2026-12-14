@@ -5,3 +5,25 @@
 body {
   margin: 0;
 }
+
+html, body, #root {
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+input, select, textarea, button {
+  max-width: 100%;
+}
+
+@media (max-width: 768px) {
+  input, select, textarea, button {
+    min-height: 44px;
+  }
+  .grid-cols-2 {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .overflow-x-auto {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+}

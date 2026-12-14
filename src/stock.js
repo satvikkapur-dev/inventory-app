@@ -38,6 +38,10 @@ export function isPurchaseMovement(entry) {
   return true;
 }
 
+function isRealPurchaseLot(lot) {
+  return lot && lot.kind !== "reversal-restore" && lot.kind !== "merge-balance" && Number(lot.price) > 0;
+}
+
 function lotTime(lot) {
   const t = lot && lot.date ? new Date(lot.date).getTime() : 0;
   return Number.isNaN(t) ? 0 : t;
@@ -70,9 +74,7 @@ export function latestPurchasePrice(item) {
   if (!item) return null;
   const recorded = Number(item.lastPurchase && item.lastPurchase.price);
   if (recorded > 0) return recorded;
-  const real = (item.lots || []).filter(
-    (lot) => lot && lot.kind !== "reversal-restore" && Number(lot.price) > 0
-  );
+  const real = (item.lots || []).filter((lot) => isRealPurchaseLot(lot));
   if (real.length) return Number(newestLot(real).price);
   const history = item.history || [];
   for (const entry of history) {
@@ -98,7 +100,7 @@ export function listChanged(prev, next) {
   return false;
 }
 
-function makeEntry({ type, qty, note, by, balance, editTag, priceNote, refBatch, refSale, lotIds, direction }) {
+function makeEntry({ type, qty, note, by, balance, editTag, priceNote, refBatch, refSale, lotIds, direction, godownId }) {
   const entry = {
     id: uid(),
     type,
@@ -113,6 +115,7 @@ function makeEntry({ type, qty, note, by, balance, editTag, priceNote, refBatch,
   if (refBatch) entry.refBatch = refBatch;
   if (refSale) entry.refSale = refSale;
   if (lotIds && lotIds.length) entry.lotIds = [...lotIds];
+  if (godownId) entry.godownId = godownId;
   if (type === "reversal") entry.direction = direction === "out" ? "out" : "in";
   if (entry.balance < 0) entry.negative = true;
   return entry;
@@ -192,13 +195,13 @@ export function consumeMaterial(item, qtyNeeded) {
 
 // A raw-material receipt always opens its own lot at an explicit price.
 // Missing price does not merge into the previous lot.
-export function addStockInLot(item, qty, price) {
+export function addStockInLot(item, qty, price, extra) {
   if (item.category !== "Raw material") {
-    return { qty: round2((item.qty || 0) + qty), lots: item.lots || null, rejected: false };
+    return { qty: round2((item.qty || 0) + qty), lots: item.lots || null, rejected: false, lot: null };
   }
   const numeric = typeof price === "number" ? price : (price === "" || price == null ? NaN : Number(price));
   if (!(numeric > 0)) {
-    return { qty: item.qty, lots: item.lots || null, rejected: true };
+    return { qty: item.qty, lots: item.lots || null, rejected: true, lot: null };
   }
   const lots = Array.isArray(item.lots) ? item.lots.map((l) => l) : [];
   if (!Array.isArray(item.lots) && item.qty > 0) {
@@ -209,8 +212,12 @@ export function addStockInLot(item, qty, price) {
       date: new Date().toISOString(),
     });
   }
-  lots.push({ id: uid(), qty: round2(qty), price: numeric, date: new Date().toISOString() });
-  return { qty: round2((item.qty || 0) + qty), lots, rejected: false };
+  const created = { id: uid(), qty: round2(qty), price: numeric, date: new Date().toISOString() };
+  if (extra && extra.mfgDate) created.mfgDate = extra.mfgDate;
+  if (extra && extra.expiryDate) created.expiryDate = extra.expiryDate;
+  if (extra && extra.godownId) created.godownId = extra.godownId;
+  lots.push(created);
+  return { qty: round2((item.qty || 0) + qty), lots, rejected: false, lot: created };
 }
 
 export function stockIn(item, qty, enteredPrice, opts = {}) {
@@ -227,6 +234,7 @@ export function stockIn(item, qty, enteredPrice, opts = {}) {
           note: "Stock in",
           by: opts.by,
           balance: added.qty,
+          godownId: opts.godownId,
         }),
       }),
     };
@@ -243,7 +251,7 @@ export function stockIn(item, qty, enteredPrice, opts = {}) {
     if (!(price > 0)) return { ok: false, reason: "no-rate" };
   }
 
-  const added = addStockInLot(item, qty, price);
+  const added = addStockInLot(item, qty, price, opts);
   if (added.rejected) return { ok: false, reason: "price" };
   const priceNote = opts.canViewCosting
     ? `₹${price}/${item.unit} (${fromLastRate ? "last purchase rate" : "new lot"})`
@@ -262,6 +270,7 @@ export function stockIn(item, qty, enteredPrice, opts = {}) {
         by: opts.by,
         balance: added.qty,
         priceNote,
+        godownId: opts.godownId,
       }),
     }),
   };
@@ -282,6 +291,7 @@ export function stockOut(item, qty, opts = {}) {
       by: opts.by,
       balance: consumed.newQty,
       priceNote,
+      godownId: opts.godownId,
     }),
   });
 }
@@ -524,16 +534,31 @@ function applyRestore(books, itemId, qty, unitCostUsed, lotsUsed, meta) {
   return restored;
 }
 
-function adjustFinishedGood(books, { productName, delta, batch, actorName, editTag, outputUnit, reversal }) {
+function adjustFinishedGood(books, { productId, productName, delta, batch, actorName, editTag, outputUnit, reversal }) {
   const amount = round2(delta);
   if (!amount) return;
-  const key = normName(productName);
-  const idx = books.state.items.findIndex(
-    (i) => i.category === "Finished good" && normName(i.name) === key
-  );
   const refBatch = batchRef(batch);
+  let loc = null;
+  // An explicit product id wins, including a finished good that lives in
+  // shared stock. Legacy batches have no id and still match by name inside
+  // the division list only.
+  if (productId) {
+    const inItems = books.state.items.findIndex((i) => i.id === productId);
+    if (inItems >= 0) loc = { which: "items", index: inItems };
+    else {
+      const inShared = books.state.shared.findIndex((i) => i.id === productId);
+      if (inShared >= 0) loc = { which: "shared", index: inShared };
+    }
+  }
+  if (!loc) {
+    const key = normName(productName);
+    const idx = books.state.items.findIndex(
+      (i) => i.category === "Finished good" && normName(i.name) === key
+    );
+    if (idx >= 0) loc = { which: "items", index: idx };
+  }
 
-  if (idx < 0) {
+  if (!loc) {
     if (amount < 0) return;
     const entry = makeEntry({
       type: "in",
@@ -545,7 +570,7 @@ function adjustFinishedGood(books, { productName, delta, batch, actorName, editT
       refBatch,
     });
     books.prependItem({
-      id: uid(),
+      id: productId || uid(),
       name: productName,
       category: "Finished good",
       qty: amount,
@@ -558,7 +583,7 @@ function adjustFinishedGood(books, { productName, delta, batch, actorName, editT
     return;
   }
 
-  const fg = books.state.items[idx];
+  const fg = (loc.which === "items" ? books.state.items : books.state.shared)[loc.index];
   const newQty = round2((fg.qty || 0) + amount);
   const entry = makeEntry({
     type: reversal ? "reversal" : (amount > 0 ? "in" : "out"),
@@ -570,7 +595,7 @@ function adjustFinishedGood(books, { productName, delta, batch, actorName, editT
     editTag,
     refBatch,
   });
-  books.write("items", idx, stampItem(fg, { qty: newQty, historyEntry: entry }));
+  books.write(loc.which, loc.index, stampItem(fg, { qty: newQty, historyEntry: entry }));
 }
 
 export function applyBatchStock(batch, items, sharedItems, actorName, editTag) {
@@ -629,6 +654,7 @@ export function applyBatchStock(batch, items, sharedItems, actorName, editTag) {
 
   if ((batch.outputQty || 0) > 0) {
     adjustFinishedGood(books, {
+      productId: batch.productId,
       productName: batch.productName,
       delta: batch.outputQty,
       batch,
@@ -675,6 +701,7 @@ export function reverseBatchStock(batch, items, sharedItems, actorName, editTag)
 
   if ((batch.outputQty || 0) > 0) {
     adjustFinishedGood(books, {
+      productId: batch.productId,
       productName: batch.productName,
       delta: -batch.outputQty,
       batch,
@@ -791,6 +818,11 @@ function containerPlan(original, edited, books) {
     capacityKg,
     item,
   };
+}
+
+function sameFinishedProduct(original, edited) {
+  if (original.productId && edited.productId) return original.productId === edited.productId;
+  return normName(original.productName) === normName(edited.productName);
 }
 
 // Edit applies only the quantity difference. Identical quantities do not
@@ -1002,13 +1034,15 @@ export function editBatchStock(original, edited, items, sharedItems, actorName, 
     }
   }
 
-  const sameProduct = normName(original.productName) === normName(edited.productName);
+  const sameProduct = sameFinishedProduct(original, edited);
   const oldOut = round2(original.outputQty || 0);
   const newOut = round2(edited.outputQty || 0);
   if (sameProduct) {
     const delta = round2(newOut - oldOut);
+    const productId = edited.productId || original.productId;
     if (delta > 0) {
       adjustFinishedGood(books, {
+        productId,
         productName: edited.productName,
         delta,
         batch: edited,
@@ -1019,6 +1053,7 @@ export function editBatchStock(original, edited, items, sharedItems, actorName, 
       });
     } else if (delta < 0) {
       adjustFinishedGood(books, {
+        productId,
         productName: edited.productName,
         delta,
         batch: edited,
@@ -1031,6 +1066,7 @@ export function editBatchStock(original, edited, items, sharedItems, actorName, 
   } else {
     if (oldOut > 0) {
       adjustFinishedGood(books, {
+        productId: original.productId,
         productName: original.productName,
         delta: -oldOut,
         batch: edited,
@@ -1042,6 +1078,7 @@ export function editBatchStock(original, edited, items, sharedItems, actorName, 
     }
     if (newOut > 0) {
       adjustFinishedGood(books, {
+        productId: edited.productId,
         productName: edited.productName,
         delta: newOut,
         batch: edited,
@@ -1156,4 +1193,1116 @@ export function applyFinishedGoodDelta(items, sharedItems, spec) {
   next[loc.index] = updated;
   if (loc.which === "items") return { items: next, sharedItems };
   return { items, sharedItems: next };
+}
+
+// A sale or batch can name a finished good that is not on the books yet.
+// The new item starts at zero so the following stock movement is the one
+// that gives it a balance. Existing items are left untouched.
+export function ensureFinishedGood(items, sharedItems, spec) {
+  const loc = locateFinishedGood(items, sharedItems, spec);
+  if (loc) return { items, sharedItems, created: false };
+  const item = {
+    id: spec.productId || uid(),
+    name: spec.productName,
+    category: "Finished good",
+    qty: 0,
+    unit: spec.unit || "kg",
+    threshold: 0,
+    costPerUnit: 0,
+    supplier: { name: "", contact: "", leadTime: null },
+    history: [],
+  };
+  return { items: [item, ...(items || [])], sharedItems: sharedItems || [], created: true, item };
+}
+
+const MASS_IN_KG = { g: 0.001, kg: 1 };
+const VOL_IN_L = { ml: 0.001, l: 1 };
+
+function unitMeasure(unit) {
+  const key = (unit || "").trim().toLowerCase();
+  if (MASS_IN_KG[key] != null) return { dim: "mass", factor: MASS_IN_KG[key] };
+  if (VOL_IN_L[key] != null) return { dim: "vol", factor: VOL_IN_L[key] };
+  return { dim: "other", factor: 1 };
+}
+
+// Percent of the batch. g/kg and ml/L are converted first. Mixed dimensions
+// fall back to the numbers as entered.
+export function ingredientPercents(ingredients) {
+  const rows = (ingredients || []).map((row) => ({
+    ...row,
+    qty: Number(row.qty) || 0,
+  }));
+  const measures = rows.map((row) => unitMeasure(row.unit));
+  const dims = new Set(rows.map((row, i) => (row.qty > 0 ? measures[i].dim : null)).filter(Boolean));
+  const convertible = dims.size === 1 && !dims.has("other");
+  const bases = rows.map((row, i) => (convertible ? row.qty * measures[i].factor : row.qty));
+  const total = bases.reduce((sum, n) => sum + n, 0);
+  return rows.map((row, i) => ({
+    ...row,
+    percent: total > 0 ? round2((bases[i] / total) * 100) : 0,
+  }));
+}
+
+// Scale a recipe's standard batch to a chosen output quantity. Lines stay
+// editable after this — the helper only returns the filled quantities.
+export function scaleRecipe(recipe, batchQty) {
+  const standard = Number(recipe && recipe.standardBatchQty);
+  const target = Number(batchQty);
+  if (!(standard > 0) || !(target > 0)) return { ok: false, reason: "qty", lines: [] };
+  const factor = target / standard;
+  const lines = ingredientPercents((recipe.ingredients || []).map((ing) => ({
+    itemId: ing.itemId,
+    itemName: ing.itemName,
+    unit: ing.unit,
+    qty: round2((Number(ing.qty) || 0) * factor),
+    standardQty: Number(ing.qty) || 0,
+  })));
+  return {
+    ok: true,
+    factor,
+    lines,
+    outputQty: round2(target),
+    outputUnit: recipe.standardBatchUnit || "kg",
+    processNotes: recipe.processNotes || "",
+    recipeId: recipe.id || null,
+    recipeVersion: recipe.version || 1,
+  };
+}
+
+function purchaseStamp(purchase, rate) {
+  const day = purchase && purchase.date;
+  const date = day && String(day).length === 10 ? `${day}T00:00:00.000Z` : (day || new Date().toISOString());
+  return {
+    price: rate,
+    date,
+    supplierId: purchase.supplierId || null,
+    supplierName: purchase.supplierName || null,
+    invoiceNo: purchase.invoiceNo || null,
+    purchaseId: purchase.id || null,
+  };
+}
+
+function preferPurchase(current, incoming) {
+  if (!incoming || !(Number(incoming.price) > 0)) return current || null;
+  if (!current || !(Number(current.price) > 0)) return incoming;
+  const left = new Date(current.date).getTime() || 0;
+  const right = new Date(incoming.date).getTime() || 0;
+  return right >= left ? incoming : current;
+}
+
+// One purchase receipt opens a priced lot per raw-material line via the
+// same addStockInLot path as a manual stock-in. The lot price is the
+// entered rate. GST and freight stay on the purchase document.
+export function applyPurchase(purchase, items, sharedItems, actorName) {
+  const books = openBooks(items || [], sharedItems || []);
+  const posted = [];
+  const skipped = [];
+  for (const line of (purchase && purchase.lines) || []) {
+    const qty = round2(Number(line.qty) || 0);
+    const rate = Number(line.rate);
+    if (!(qty > 0)) {
+      skipped.push({ ...line, reason: "qty" });
+      continue;
+    }
+    if (!(rate > 0)) {
+      skipped.push({ ...line, reason: "price" });
+      continue;
+    }
+    if (!books.findId(line.itemId)) {
+      skipped.push({ ...line, reason: "missing" });
+      continue;
+    }
+    let rejected = false;
+    books.updateId(line.itemId, (original) => {
+      const added = addStockInLot(original, qty, rate);
+      if (added.rejected) {
+        rejected = true;
+        return original;
+      }
+      const changes = {
+        qty: added.qty,
+        lastPurchase: preferPurchase(original.lastPurchase, purchaseStamp(purchase, rate)),
+        historyEntry: makeEntry({
+          type: "in",
+          qty,
+          note: `Purchase ${purchase.invoiceNo || "—"} — ${purchase.supplierName || "supplier"}`.replace(/\s+/g, " ").trim(),
+          by: actorName,
+          balance: added.qty,
+          priceNote: `₹${rate}/${original.unit || line.unit || ""}`.trim(),
+        }),
+      };
+      if (original.category === "Raw material") changes.lots = added.lots;
+      return stampItem(original, changes);
+    });
+    if (rejected) skipped.push({ ...line, reason: "price" });
+    else posted.push({ ...line, qty, rate });
+  }
+  return {
+    ok: posted.length > 0,
+    posted,
+    skipped,
+    nextItems: books.state.items,
+    nextSharedItems: books.state.shared,
+    itemsChanged: books.state.itemsChanged,
+    sharedChanged: books.state.sharedChanged,
+  };
+}
+
+function consumePreferringLot(item, lotId, qtyNeeded) {
+  const need = round2(qtyNeeded);
+  if (!Array.isArray(item.lots) || item.lots.length === 0) return consumeMaterial(item, need);
+  let remaining = need;
+  const lots = item.lots.map((lot) => ({ ...lot }));
+  const breakdown = [];
+  const take = (lot, qty) => {
+    const used = round2(Math.min(Math.max(0, lot.qty), qty));
+    if (!(used > 0)) return 0;
+    lot.qty = round2(lot.qty - used);
+    breakdown.push({ lotId: lot.id, qty: used });
+    return used;
+  };
+  if (lotId) {
+    const preferred = lots.find((lot) => lot.id === lotId && lot.qty > 0);
+    if (preferred) remaining = round2(remaining - take(preferred, remaining));
+  }
+  for (const lot of lots) {
+    if (!(remaining > 0)) break;
+    remaining = round2(remaining - take(lot, remaining));
+  }
+  const consumedQty = round2(need - Math.max(0, remaining));
+  let cost = 0;
+  for (const row of breakdown) {
+    const source = item.lots.find((lot) => lot.id === row.lotId);
+    cost += row.qty * (source ? Number(source.price) || 0 : 0);
+  }
+  return {
+    cost,
+    newQty: round2((item.qty || 0) - need),
+    newLots: lots,
+    unitCostUsed: consumedQty > 0 ? cost / consumedQty : (item.costPerUnit || 0),
+    lotsUsed: breakdown,
+    shortfall: round2(Math.max(0, remaining)),
+  };
+}
+
+// A goods receipt opens one lot per raw-material line at the purchase-order
+// rate. The bill does not call this — stock is counted on the GRN only.
+export function applyGoodsReceipt(grn, items, sharedItems, actorName) {
+  const books = openBooks(items || [], sharedItems || []);
+  const posted = [];
+  const skipped = [];
+  for (const line of (grn && grn.lines) || []) {
+    const qty = round2(Number(line.qty) || 0);
+    const rate = Number(line.rate);
+    if (!(qty > 0) || !(rate > 0) || !books.findId(line.itemId)) {
+      skipped.push({ ...line, reason: !(qty > 0) ? "qty" : !(rate > 0) ? "price" : "missing" });
+      continue;
+    }
+    let lotId = null;
+    let rejected = false;
+    books.updateId(line.itemId, (original) => {
+      const added = addStockInLot(original, qty, rate, line);
+      if (added.rejected) {
+        rejected = true;
+        return original;
+      }
+      lotId = added.lot ? added.lot.id : null;
+      const changes = {
+        qty: added.qty,
+        lastPurchase: preferPurchase(original.lastPurchase, purchaseStamp({
+          ...grn,
+          invoiceNo: grn.number || grn.invoiceNo || null,
+        }, rate)),
+          historyEntry: makeEntry({
+            type: "in",
+            qty,
+            note: `GRN ${grn.number || "—"} — ${grn.supplierName || "supplier"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: added.qty,
+            priceNote: `₹${rate}/${original.unit || line.unit || ""}`.trim(),
+            godownId: line.godownId,
+          }),
+      };
+      if (original.category === "Raw material") changes.lots = added.lots;
+      return stampItem(original, changes);
+    });
+    if (rejected) skipped.push({ ...line, reason: "price" });
+    else posted.push({ ...line, qty, rate, lotId });
+  }
+  return {
+    ok: posted.length > 0,
+    posted,
+    skipped,
+    nextItems: books.state.items,
+    nextSharedItems: books.state.shared,
+    itemsChanged: books.state.itemsChanged,
+    sharedChanged: books.state.sharedChanged,
+  };
+}
+
+// A delivery challan is the stock-out. Raw materials leave by FIFO lots.
+// Finished goods use the same quantity movement as a direct sale.
+export function applyChallanStock(challan, items, sharedItems, actorName) {
+  const books = openBooks(items || [], sharedItems || []);
+  const lines = [];
+  for (const line of (challan && challan.lines) || []) {
+    const qty = round2(Number(line.qty) || 0);
+    if (!(qty > 0) || !books.findId(line.itemId)) {
+      lines.push({ ...line, qty, posted: false });
+      continue;
+    }
+    const current = books.getById(line.itemId);
+    const tracked = Array.isArray(current.lots) && (current.category === "Raw material" || current.lots.length > 0);
+    if (tracked) {
+      let consumed = null;
+      books.updateId(line.itemId, (original) => {
+        consumed = consumeMaterial(original, qty);
+        return stampItem(original, {
+          qty: consumed.newQty,
+          ...(consumed.newLots != null ? { lots: consumed.newLots } : {}),
+          historyEntry: makeEntry({
+            type: "out",
+            qty,
+            note: `Challan ${challan.number || "—"} — ${challan.customerName || "customer"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: consumed.newQty,
+            refSale: challan.id,
+            priceNote: consumed.unitCostUsed ? `₹${consumed.unitCostUsed.toFixed(2)}/${original.unit || line.unit || ""}` : null,
+            godownId: line.godownId,
+          }),
+        });
+      });
+      lines.push({
+        ...line,
+        qty,
+        posted: true,
+        lotsUsed: consumed.lotsUsed,
+        unitCostUsed: consumed.unitCostUsed,
+      });
+    } else {
+      books.updateId(line.itemId, (original) => {
+        const newQty = round2((original.qty || 0) - qty);
+        return stampItem(original, {
+          qty: newQty,
+          historyEntry: makeEntry({
+            type: "out",
+            qty,
+            note: `Challan ${challan.number || "—"} — ${challan.customerName || "customer"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: newQty,
+            refSale: challan.id,
+            godownId: line.godownId,
+          }),
+        });
+      });
+      lines.push({ ...line, qty, posted: true, lotsUsed: null });
+    }
+  }
+  return {
+    ok: lines.some((line) => line.posted),
+    lines,
+    nextItems: books.state.items,
+    nextSharedItems: books.state.shared,
+    itemsChanged: books.state.itemsChanged,
+    sharedChanged: books.state.sharedChanged,
+  };
+}
+
+// Customer credit-note returns put quantity back on the lots it left.
+// Supplier debit-note returns take it off the GRN lot. A rate line does neither.
+export function applyNoteStock(note, items, sharedItems, actorName) {
+  const books = openBooks(items || [], sharedItems || []);
+  const customerReturn = note && note.partyKind !== "supplier" && note.kind === "credit";
+  const supplierReturn = note && note.partyKind === "supplier" && note.kind === "debit";
+  for (const line of (note && note.lines) || []) {
+    if (!line || line.effect !== "return") continue;
+    const qty = round2(Number(line.qty) || 0);
+    if (!(qty > 0) || !books.findId(line.itemId)) continue;
+    if (customerReturn) {
+      books.updateId(line.itemId, (original) => {
+        if (Array.isArray(original.lots)) {
+          const restored = restoreLotsExact(original, qty, line.unitCostUsed, line.lotsUsed == null ? null : line.lotsUsed);
+          return stampItem(original, {
+            qty: restored.qty,
+            lots: restored.lots,
+            historyEntry: makeEntry({
+              type: "reversal",
+              direction: "in",
+              qty,
+              note: `Credit note ${note.number || "—"} — ${note.partyName || "customer"}`.replace(/\s+/g, " ").trim(),
+              by: actorName,
+              balance: restored.qty,
+              lotIds: restored.lotIds,
+            }),
+          });
+        }
+        const newQty = round2((original.qty || 0) + qty);
+        return stampItem(original, {
+          qty: newQty,
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "in",
+            qty,
+            note: `Credit note ${note.number || "—"} — ${note.partyName || "customer"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: newQty,
+          }),
+        });
+      });
+    } else if (supplierReturn) {
+      books.updateId(line.itemId, (original) => {
+        const taken = consumePreferringLot(original, line.lotId, qty);
+        return stampItem(original, {
+          qty: taken.newQty,
+          ...(taken.newLots != null ? { lots: taken.newLots } : {}),
+          historyEntry: makeEntry({
+            type: "out",
+            qty,
+            note: `Debit note ${note.number || "—"} — ${note.partyName || "supplier"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: taken.newQty,
+          }),
+        });
+      });
+    }
+  }
+  return {
+    nextItems: books.state.items,
+    nextSharedItems: books.state.shared,
+    itemsChanged: books.state.itemsChanged,
+    sharedChanged: books.state.sharedChanged,
+  };
+}
+
+// Reduce only the listed lots. A missing or short lot fails. No new lot is opened.
+export function consumeLotsExact(item, lotsUsed) {
+  const rows = (lotsUsed || []).filter((used) => used && used.lotId && used.qty > 0);
+  const total = round2(rows.reduce((sum, used) => sum + Number(used.qty), 0));
+  if (!Array.isArray(item.lots)) {
+    return { ok: true, qty: round2((item.qty || 0) - total), lots: item.lots == null ? null : item.lots, total };
+  }
+  const lots = item.lots.map((lot) => ({ ...lot }));
+  for (const used of rows) {
+    const lot = lots.find((row) => row.id === used.lotId);
+    if (!lot || lot.qty + 1e-9 < used.qty) return { ok: false, reason: "short" };
+    lot.qty = round2(lot.qty - used.qty);
+  }
+  return { ok: true, qty: round2((item.qty || 0) - total), lots, total };
+}
+
+// Change quantity (and optionally price) on a lot that already exists.
+export function adjustLotQty(item, lotId, delta, price) {
+  if (!Array.isArray(item.lots)) return { ok: false, reason: "no-lots" };
+  const index = item.lots.findIndex((lot) => lot.id === lotId);
+  if (index < 0) return { ok: false, reason: "lot" };
+  const nextQty = round2((item.lots[index].qty || 0) + delta);
+  if (nextQty < -1e-9) return { ok: false, reason: "short" };
+  const lots = item.lots.map((lot, i) => {
+    if (i !== index) return lot;
+    const next = { ...lot, qty: nextQty };
+    if (Number(price) > 0) next.price = Number(price);
+    return next;
+  });
+  return { ok: true, lots, qty: round2((item.qty || 0) + delta) };
+}
+
+function preflightSameLots(lines, items, sharedItems, check) {
+  for (const line of lines) {
+    const item = (items || []).find((row) => row.id === line.itemId) || (sharedItems || []).find((row) => row.id === line.itemId);
+    if (!item) return { ok: false, reason: "missing" };
+    const result = check(item, line);
+    if (result && result.ok === false) return result;
+  }
+  return { ok: true };
+}
+
+function stockResult(books, ok, reason) {
+  if (!ok) return { ok: false, reason: reason || "short" };
+  return {
+    ok: true,
+    nextItems: books.state.items,
+    nextSharedItems: books.state.shared,
+    itemsChanged: books.state.itemsChanged,
+    sharedChanged: books.state.sharedChanged,
+  };
+}
+
+// Cancelling a receipt takes the quantity off the lot the receipt opened.
+export function reverseGoodsReceipt(grn, items, sharedItems, actorName) {
+  const lines = ((grn && grn.lines) || []).filter((line) => line && line.qty > 0);
+  const ready = preflightSameLots(lines, items, sharedItems, (item, line) => {
+    if (line.lotId && Array.isArray(item.lots)) {
+      const lot = item.lots.find((row) => row.id === line.lotId);
+      if (!lot || lot.qty + 1e-9 < line.qty) return { ok: false, reason: "short" };
+    }
+    return { ok: true };
+  });
+  if (!ready.ok) return ready;
+  const books = openBooks(items || [], sharedItems || []);
+  for (const line of lines) {
+    let failed = false;
+    books.updateId(line.itemId, (original) => {
+      if (line.lotId && Array.isArray(original.lots)) {
+        const adjusted = adjustLotQty(original, line.lotId, -line.qty);
+        if (!adjusted.ok) {
+          failed = true;
+          return original;
+        }
+        return stampItem(original, {
+          qty: adjusted.qty,
+          lots: adjusted.lots,
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "out",
+            qty: line.qty,
+            note: `Reversed — GRN ${grn.number || ""}`.trim(),
+            by: actorName,
+            balance: adjusted.qty,
+            lotIds: [line.lotId],
+          }),
+        });
+      }
+      const qty = round2((original.qty || 0) - line.qty);
+      return stampItem(original, {
+        qty,
+        historyEntry: makeEntry({
+          type: "reversal",
+          direction: "out",
+          qty: line.qty,
+          note: `Reversed — GRN ${grn.number || ""}`.trim(),
+          by: actorName,
+          balance: qty,
+        }),
+      });
+    });
+    if (failed) return { ok: false, reason: "short" };
+  }
+  return stockResult(books, true);
+}
+
+// Put a challan's quantity back on the lots it left. Finished goods have no lots.
+export function reverseChallanStock(challan, items, sharedItems, actorName) {
+  const lines = ((challan && challan.lines) || []).filter((line) => line && line.posted !== false && line.qty > 0);
+  const books = openBooks(items || [], sharedItems || []);
+  for (const line of lines) {
+    if (!books.findId(line.itemId)) return { ok: false, reason: "missing" };
+    books.updateId(line.itemId, (original) => {
+      if (Array.isArray(original.lots) && line.lotsUsed) {
+        const restored = restoreLotsExact(original, line.qty, line.unitCostUsed, line.lotsUsed);
+        return stampItem(original, {
+          qty: restored.qty,
+          lots: restored.lots,
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "in",
+            qty: line.qty,
+            note: `Reversed — challan ${challan.number || ""}`.trim(),
+            by: actorName,
+            balance: restored.qty,
+            lotIds: restored.lotIds,
+          }),
+        });
+      }
+      const qty = round2((original.qty || 0) + line.qty);
+      return stampItem(original, {
+        qty,
+        historyEntry: makeEntry({
+          type: "reversal",
+          direction: "in",
+          qty: line.qty,
+          note: `Reversed — challan ${challan.number || ""}`.trim(),
+          by: actorName,
+          balance: qty,
+        }),
+      });
+    });
+  }
+  return stockResult(books, true);
+}
+
+export function reverseNoteStock(note, items, sharedItems, actorName) {
+  const lines = ((note && note.lines) || []).filter((line) => line && line.effect === "return" && line.qty > 0);
+  const customer = note && note.partyKind !== "supplier" && note.kind === "credit";
+  const supplier = note && note.partyKind === "supplier" && note.kind === "debit";
+  if (customer) {
+    const ready = preflightSameLots(lines, items, sharedItems, (item, line) => consumeLotsExact(item, line.lotsUsed || (line.lotId ? [{ lotId: line.lotId, qty: line.qty }] : [])));
+    if (!ready.ok) return ready;
+  }
+  const books = openBooks(items || [], sharedItems || []);
+  for (const line of lines) {
+    if (!books.findId(line.itemId)) continue;
+    if (customer) {
+      let failed = false;
+      books.updateId(line.itemId, (original) => {
+        const taken = consumeLotsExact(original, line.lotsUsed || (line.lotId ? [{ lotId: line.lotId, qty: line.qty }] : []));
+        if (!taken.ok) {
+          failed = true;
+          return original;
+        }
+        return stampItem(original, {
+          qty: taken.qty,
+          ...(taken.lots != null ? { lots: taken.lots } : {}),
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "out",
+            qty: line.qty,
+            note: `Reversed — credit note ${note.number || ""}`.trim(),
+            by: actorName,
+            balance: taken.qty,
+            lotIds: (line.lotsUsed || []).map((row) => row.lotId),
+          }),
+        });
+      });
+      if (failed) return { ok: false, reason: "short" };
+    } else if (supplier) {
+      books.updateId(line.itemId, (original) => {
+        const used = line.lotId ? [{ lotId: line.lotId, qty: line.qty }] : (line.lotsUsed || null);
+        if (Array.isArray(original.lots)) {
+          const restored = restoreLotsExact(original, line.qty, line.rate, used);
+          return stampItem(original, {
+            qty: restored.qty,
+            lots: restored.lots,
+            historyEntry: makeEntry({
+              type: "reversal",
+              direction: "in",
+              qty: line.qty,
+              note: `Reversed — debit note ${note.number || ""}`.trim(),
+              by: actorName,
+              balance: restored.qty,
+              lotIds: restored.lotIds,
+            }),
+          });
+        }
+        const qty = round2((original.qty || 0) + line.qty);
+        return stampItem(original, {
+          qty,
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "in",
+            qty: line.qty,
+            note: `Reversed — debit note ${note.number || ""}`.trim(),
+            by: actorName,
+            balance: qty,
+          }),
+        });
+      });
+    }
+  }
+  return stockResult(books, true);
+}
+
+// Edit a receipt by the quantity difference on the same lot. A higher quantity
+// does not open a second lot.
+export function reviseGoodsReceipt(original, nextLines, items, sharedItems, actorName) {
+  const lines = nextLines || [];
+  const ready = preflightSameLots(original.lines || [], items, sharedItems, (item, line) => {
+    const next = lines.find((row) => row.id === line.id) || line;
+    const delta = round2((Number(next.qty) || 0) - (Number(line.qty) || 0));
+    const price = Number(next.rate) > 0 && Number(next.rate) !== Number(line.rate) ? Number(next.rate) : null;
+    if (!delta && !price) return { ok: true };
+    if (!line.lotId) return { ok: true };
+    return adjustLotQty(item, line.lotId, delta, price);
+  });
+  if (!ready.ok) return ready;
+  const books = openBooks(items || [], sharedItems || []);
+  const posted = [];
+  for (const line of original.lines || []) {
+    const next = lines.find((row) => row.id === line.id);
+    if (!next) continue;
+    const delta = round2((Number(next.qty) || 0) - (Number(line.qty) || 0));
+    const price = Number(next.rate) > 0 ? Number(next.rate) : line.rate;
+    if (!books.findId(line.itemId) || (!delta && price === line.rate)) {
+      posted.push({ ...line, ...next, qty: Number(next.qty) || line.qty, rate: price });
+      continue;
+    }
+    books.updateId(line.itemId, (item) => {
+      if (line.lotId && Array.isArray(item.lots)) {
+        const adjusted = adjustLotQty(item, line.lotId, delta, price !== line.rate ? price : null);
+        if (!adjusted.ok) return item;
+        return stampItem(item, {
+          qty: adjusted.qty,
+          lots: adjusted.lots,
+          historyEntry: makeEntry({
+            type: delta < 0 ? "reversal" : "in",
+            direction: delta < 0 ? "out" : undefined,
+            qty: Math.abs(delta) || 0,
+            note: `Edited — GRN ${original.number || ""}`.trim(),
+            by: actorName,
+            balance: adjusted.qty,
+            lotIds: [line.lotId],
+          }),
+        });
+      }
+      const qty = round2((item.qty || 0) + delta);
+      return stampItem(item, {
+        qty,
+        historyEntry: makeEntry({
+          type: delta < 0 ? "reversal" : "in",
+          direction: delta < 0 ? "out" : undefined,
+          qty: Math.abs(delta),
+          note: `Edited — GRN ${original.number || ""}`.trim(),
+          by: actorName,
+          balance: qty,
+        }),
+      });
+    });
+    posted.push({ ...line, qty: Number(next.qty), rate: price });
+  }
+  return { ...stockResult(books, true), lines: posted };
+}
+
+export const PURCHASE_JUMP = 0.05;
+
+function sortedRealLots(item) {
+  return ((item && item.lots) || [])
+    .filter((lot) => isRealPurchaseLot(lot))
+    .slice()
+    .sort((a, b) => lotTime(a) - lotTime(b) || 0);
+}
+
+// Latest rate against the previous purchase. Jumps above 5% are flagged.
+// Purchase lines win when the register has them; otherwise the two newest
+// real lots are compared.
+export function purchaseRateChange(item, purchases) {
+  if (!item) return null;
+  const rows = [];
+  for (const purchase of purchases || []) {
+    for (const line of purchase.lines || []) {
+      if (line.itemId !== item.id) continue;
+      const rate = Number(line.rate);
+      if (!(rate > 0)) continue;
+      rows.push({ rate, date: purchase.date || purchase.createdAt || "" });
+    }
+  }
+  rows.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  let latest = null;
+  let previous = null;
+  let source = null;
+  if (rows.length >= 2) {
+    latest = rows[rows.length - 1].rate;
+    previous = rows[rows.length - 2].rate;
+    source = "purchases";
+  } else if (rows.length === 1) {
+    latest = rows[0].rate;
+    const lots = sortedRealLots(item).filter((lot) => round2(Number(lot.price)) !== round2(latest));
+    if (lots.length) {
+      previous = Number(lots[lots.length - 1].price);
+      source = "purchases";
+    }
+  } else {
+    const lots = sortedRealLots(item);
+    if (lots.length >= 2) {
+      latest = Number(lots[lots.length - 1].price);
+      previous = Number(lots[lots.length - 2].price);
+      source = "lots";
+    } else if (lots.length === 1) {
+      latest = Number(lots[0].price);
+      source = "lots";
+    } else {
+      const recorded = Number(item.lastPurchase && item.lastPurchase.price);
+      if (recorded > 0) {
+        latest = recorded;
+        source = "lastPurchase";
+      }
+    }
+  }
+  if (!(latest > 0)) return null;
+  const changePct = previous > 0 ? (latest - previous) / previous : null;
+  return {
+    latest,
+    previous: previous > 0 ? previous : null,
+    changePct,
+    jump: changePct != null && Math.abs(changePct) > PURCHASE_JUMP,
+    source,
+  };
+}
+
+function specBound(value) {
+  if (value == null || value === "") return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+// Compare a logged QC result with the recipe spec of the same parameter
+// name. null means the recipe has no comparable spec for that line.
+export function flagQcAgainstRecipe(test, recipe) {
+  const specs = new Map(((recipe && recipe.qcSpecs) || []).map((spec) => [normName(spec.name), spec]));
+  return ((test && test.parameters) || []).map((param) => {
+    const spec = specs.get(normName(param.name));
+    if (!spec) return { ...param, recipeOutOfSpec: null, recipeSpecMin: null, recipeSpecMax: null };
+    const min = specBound(spec.specMin != null ? spec.specMin : spec.min);
+    const max = specBound(spec.specMax != null ? spec.specMax : spec.max);
+    const result = specBound(param.result);
+    let recipeOutOfSpec = null;
+    if (result != null && (min != null || max != null)) {
+      recipeOutOfSpec = (min != null && result < min) || (max != null && result > max);
+    }
+    return {
+      ...param,
+      recipeSpecMin: min,
+      recipeSpecMax: max,
+      recipeUnit: spec.unit || "",
+      recipeMethod: spec.method || "",
+      recipeOutOfSpec,
+    };
+  });
+}
+
+export function testsForBatch(tests, batch) {
+  if (!batch) return [];
+  return (tests || []).filter((test) => {
+    if (test.batchId && batch.id && test.batchId === batch.id) return true;
+    if (!test.batchNumber || !batch.batchNumber) return false;
+    if (normName(test.batchNumber) !== normName(batch.batchNumber)) return false;
+    if (test.productId && batch.productId) return test.productId === batch.productId;
+    return normName(test.productName) === normName(batch.productName);
+  });
+}
+
+// Re-read inventory/shared, then replace only the items this edit changed
+// and drop only the ids it removed. Items another division wrote stay put.
+export function patchSharedItems(serverItems, localBefore, localAfter) {
+  const beforeById = new Map((localBefore || []).map((item) => [item.id, item]));
+  const afterById = new Map();
+  for (const item of localAfter || []) afterById.set(item.id, item);
+  const changed = new Set();
+  for (const item of localAfter || []) {
+    if (beforeById.get(item.id) !== item) changed.add(item.id);
+  }
+  const removed = new Set();
+  for (const item of localBefore || []) {
+    if (!afterById.has(item.id)) removed.add(item.id);
+  }
+  const server = serverItems || [];
+  const serverIds = new Set(server.map((item) => item.id));
+  const next = [];
+  for (const item of server) {
+    if (removed.has(item.id)) continue;
+    if (changed.has(item.id) && afterById.has(item.id)) next.push(afterById.get(item.id));
+    else next.push(item);
+  }
+  const added = [];
+  for (const item of localAfter || []) {
+    if (changed.has(item.id) && !serverIds.has(item.id)) added.push(item);
+  }
+  return [...added, ...next];
+}
+
+function locateAny(items, sharedItems, id) {
+  const inItems = (items || []).findIndex((item) => item.id === id);
+  if (inItems >= 0) return { which: "items", index: inItems, item: items[inItems] };
+  const inShared = (sharedItems || []).findIndex((item) => item.id === id);
+  if (inShared >= 0) return { which: "shared", index: inShared, item: sharedItems[inShared] };
+  return null;
+}
+
+function retargetBatch(batch, idMap, nameOf) {
+  let next = batch;
+  let changed = false;
+  const touch = (patch) => {
+    if (next === batch) next = { ...batch };
+    Object.assign(next, patch);
+    changed = true;
+  };
+  if (batch.productId && idMap.has(batch.productId)) {
+    const productId = idMap.get(batch.productId);
+    touch({ productId, productName: nameOf(productId) || batch.productName });
+  }
+  if ((batch.materials || []).some((row) => row.itemId && idMap.has(row.itemId))) {
+    touch({
+      materials: batch.materials.map((row) => {
+        if (!row.itemId || !idMap.has(row.itemId)) return row;
+        const itemId = idMap.get(row.itemId);
+        return { ...row, itemId, itemName: nameOf(itemId) || row.itemName };
+      }),
+    });
+  }
+  if (batch.containerId && idMap.has(batch.containerId)) touch({ containerId: idMap.get(batch.containerId) });
+  if (batch.containerUsed && idMap.has(batch.containerUsed.itemId)) {
+    const itemId = idMap.get(batch.containerUsed.itemId);
+    touch({
+      containerUsed: {
+        ...batch.containerUsed,
+        itemId,
+        itemName: nameOf(itemId) || batch.containerUsed.itemName,
+      },
+    });
+  }
+  return changed ? next : batch;
+}
+
+function retargetSale(sale, idMap, nameOf) {
+  if (!sale.productId || !idMap.has(sale.productId)) return sale;
+  const productId = idMap.get(sale.productId);
+  return { ...sale, productId, productName: nameOf(productId) || sale.productName };
+}
+
+function retargetRecipe(recipe, idMap, nameOf) {
+  let next = recipe;
+  let changed = false;
+  const touch = (patch) => {
+    if (next === recipe) next = { ...recipe };
+    Object.assign(next, patch);
+    changed = true;
+  };
+  if (recipe.productId && idMap.has(recipe.productId)) {
+    const productId = idMap.get(recipe.productId);
+    touch({ productId, productName: nameOf(productId) || recipe.productName });
+  }
+  if ((recipe.ingredients || []).some((row) => row.itemId && idMap.has(row.itemId))) {
+    touch({
+      ingredients: recipe.ingredients.map((row) => {
+        if (!row.itemId || !idMap.has(row.itemId)) return row;
+        const itemId = idMap.get(row.itemId);
+        return { ...row, itemId, itemName: nameOf(itemId) || row.itemName };
+      }),
+    });
+  }
+  return changed ? next : recipe;
+}
+
+function retargetPurchase(purchase, idMap, nameOf) {
+  if (!((purchase && purchase.lines) || []).some((line) => line.itemId && idMap.has(line.itemId))) return purchase;
+  return {
+    ...purchase,
+    lines: purchase.lines.map((line) => {
+      if (!line.itemId || !idMap.has(line.itemId)) return line;
+      const itemId = idMap.get(line.itemId);
+      return { ...line, itemId, itemName: nameOf(itemId) || line.itemName };
+    }),
+  };
+}
+
+function retargetSupplier(supplier, idMap, nameOf) {
+  const ids = (supplier && supplier.materialIds) || [];
+  const names = (supplier && supplier.materialNames) || [];
+  if (!ids.some((id) => idMap.has(id))) return supplier;
+  const materialIds = [];
+  const materialNames = [];
+  ids.forEach((id, index) => {
+    const next = idMap.get(id) || id;
+    if (materialIds.includes(next)) return;
+    materialIds.push(next);
+    materialNames.push(nameOf(next) || names[index] || "");
+  });
+  return { ...supplier, materialIds, materialNames };
+}
+
+function mergeLots(keepLots, extraLots) {
+  const base = Array.isArray(keepLots) ? keepLots.map((lot) => ({ ...lot })) : [];
+  const incoming = Array.isArray(extraLots) ? extraLots.map((lot) => ({ ...lot })) : [];
+  if (!base.length && !incoming.length) return Array.isArray(keepLots) || Array.isArray(extraLots) ? [] : null;
+  for (const lot of incoming) {
+    const idx = base.findIndex((row) => row.id === lot.id);
+    if (idx >= 0) base[idx] = { ...base[idx], qty: round2((base[idx].qty || 0) + (lot.qty || 0)) };
+    else base.push(lot);
+  }
+  return base;
+}
+
+// Move qty, lots, history and references onto the kept item. Duplicates stay
+// in place, marked merged and hidden, so existing documents are not dropped.
+export function applyItemMerge(input) {
+  const items = (input.items || []).slice();
+  const sharedItems = (input.sharedItems || []).slice();
+  const keepLoc = locateAny(items, sharedItems, input.keepId);
+  if (!keepLoc) return { ok: false, reason: "keep-missing" };
+  const duplicateIds = [];
+  for (const id of input.duplicateIds || []) {
+    if (id && id !== input.keepId && !duplicateIds.includes(id)) duplicateIds.push(id);
+  }
+  if (!duplicateIds.length) return { ok: false, reason: "none" };
+  const dups = [];
+  for (const id of duplicateIds) {
+    const loc = locateAny(items, sharedItems, id);
+    if (!loc) return { ok: false, reason: "duplicate-missing" };
+    if (loc.item.merged) return { ok: false, reason: "already-merged" };
+    if (loc.item.category !== keepLoc.item.category) return { ok: false, reason: "category" };
+    dups.push(loc);
+  }
+
+  const now = input.now || new Date().toISOString();
+  let seq = 0;
+  const nextId = input.nextId || (() => {
+    seq += 1;
+    return `merge-${seq}`;
+  });
+  const idMap = new Map(dups.map((dup) => [dup.item.id, keepLoc.item.id]));
+  const nameOf = (id) => (id === keepLoc.item.id ? keepLoc.item.name : null);
+
+  let qty = round2(keepLoc.item.qty || 0);
+  let lots = Array.isArray(keepLoc.item.lots) ? keepLoc.item.lots.map((lot) => ({ ...lot })) : keepLoc.item.lots;
+  let history = [...(keepLoc.item.history || [])];
+  let lastPurchase = keepLoc.item.lastPurchase || null;
+  const qtyBefore = qty;
+  const lotsBefore = Array.isArray(keepLoc.item.lots) ? keepLoc.item.lots.length : 0;
+  const dupHasLots = dups.some((dup) => Array.isArray(dup.item.lots) && dup.item.lots.length);
+  if (!Array.isArray(lots) && dupHasLots) {
+    lots = qty !== 0 ? [{
+      id: nextId(),
+      qty,
+      price: keepLoc.item.costPerUnit || 0,
+      date: now,
+      kind: "merge-balance",
+    }] : [];
+  }
+
+  for (const dup of dups) {
+    const movedQty = round2(dup.item.qty || 0);
+    qty = round2(qty + movedQty);
+    if (Array.isArray(dup.item.lots) && dup.item.lots.length) {
+      lots = mergeLots(lots, dup.item.lots);
+    }
+    const copied = (dup.item.history || []).map((entry) => ({
+      ...entry,
+      mergedFrom: dup.item.id,
+      mergedFromName: dup.item.name,
+    }));
+    history = [
+      {
+        id: nextId(),
+        type: "edit",
+        qty: movedQty,
+        date: now,
+        note: `Merged stock from ${dup.item.name}`,
+        balance: qty,
+      },
+      ...copied,
+      ...history,
+    ];
+    lastPurchase = preferPurchase(lastPurchase, dup.item.lastPurchase);
+  }
+
+  const keptItem = {
+    ...keepLoc.item,
+    qty,
+    lots: Array.isArray(lots) ? lots : lots,
+    history,
+    costPerUnit: avgCostOf({ ...keepLoc.item, qty, lots }),
+  };
+  if (lastPurchase) keptItem.lastPurchase = lastPurchase;
+  if (keptItem.qty < 0) keptItem.negative = true;
+  else delete keptItem.negative;
+
+  const place = (loc, item) => {
+    if (loc.which === "items") items[loc.index] = item;
+    else sharedItems[loc.index] = item;
+  };
+  place(keepLoc, keptItem);
+
+  const marked = dups.map((dup) => {
+    const item = {
+      ...dup.item,
+      merged: true,
+      mergedInto: keepLoc.item.id,
+      qty: 0,
+      lots: Array.isArray(dup.item.lots) ? dup.item.lots.map((lot) => ({ ...lot, qty: 0 })) : dup.item.lots,
+      history: [
+        {
+          id: nextId(),
+          type: "edit",
+          qty: round2(dup.item.qty || 0),
+          date: now,
+          note: `Merged into ${keepLoc.item.name}`,
+          balance: 0,
+        },
+        ...(dup.item.history || []),
+      ],
+    };
+    delete item.negative;
+    place(dup, item);
+    return item;
+  });
+
+  const recordsByBrand = {};
+  const referenceCounts = { batches: 0, sales: 0, recipes: 0, purchases: 0, suppliers: 0 };
+  const referenceDetails = [];
+  for (const [brand, records] of Object.entries(input.recordsByBrand || {})) {
+    const batches = (records.batches || []).map((batch) => {
+      const next = retargetBatch(batch, idMap, nameOf);
+      if (next !== batch) {
+        referenceCounts.batches += 1;
+        referenceDetails.push({ brand, kind: "batch", id: batch.id, label: `Batch ${batch.batchNumber || batch.id}` });
+      }
+      return next;
+    });
+    const sales = (records.sales || []).map((sale) => {
+      const next = retargetSale(sale, idMap, nameOf);
+      if (next !== sale) {
+        referenceCounts.sales += 1;
+        referenceDetails.push({ brand, kind: "sale", id: sale.id, label: sale.customerName || sale.id });
+      }
+      return next;
+    });
+    const recipes = (records.recipes || []).map((recipe) => {
+      const next = retargetRecipe(recipe, idMap, nameOf);
+      if (next !== recipe) {
+        referenceCounts.recipes += 1;
+        referenceDetails.push({ brand, kind: "recipe", id: recipe.id, label: recipe.code || recipe.name || recipe.id });
+      }
+      return next;
+    });
+    const purchases = (records.purchases || []).map((purchase) => {
+      const next = retargetPurchase(purchase, idMap, nameOf);
+      if (next !== purchase) {
+        referenceCounts.purchases += 1;
+        referenceDetails.push({ brand, kind: "purchase", id: purchase.id, label: purchase.invoiceNo || purchase.id });
+      }
+      return next;
+    });
+    const suppliers = (records.suppliers || []).map((supplier) => {
+      const next = retargetSupplier(supplier, idMap, nameOf);
+      if (next !== supplier) {
+        referenceCounts.suppliers += 1;
+        referenceDetails.push({ brand, kind: "supplier", id: supplier.id, label: supplier.name || supplier.id });
+      }
+      return next;
+    });
+    recordsByBrand[brand] = { batches, sales, recipes, purchases, suppliers };
+  }
+
+  return {
+    ok: true,
+    items,
+    sharedItems,
+    recordsByBrand,
+    keptItem,
+    duplicates: marked,
+    referenceCounts,
+    referenceDetails,
+    qtyBefore,
+    lotsBefore,
+    lotsAfter: Array.isArray(keptItem.lots) ? keptItem.lots.length : 0,
+  };
+}
+
+export function previewItemMerge(input) {
+  const applied = applyItemMerge(input);
+  if (!applied.ok) return applied;
+  return {
+    ok: true,
+    keep: {
+      id: applied.keptItem.id,
+      name: applied.keptItem.name,
+      category: applied.keptItem.category,
+      qtyBefore: applied.qtyBefore,
+      qtyAfter: applied.keptItem.qty,
+      lotsBefore: applied.lotsBefore,
+      lotsAfter: applied.lotsAfter,
+      unit: applied.keptItem.unit,
+    },
+    duplicates: (input.duplicateIds || []).map((id) => {
+      const loc = locateAny(input.items, input.sharedItems, id);
+      const item = loc ? loc.item : null;
+      return item ? {
+        id: item.id,
+        name: item.name,
+        qty: round2(item.qty || 0),
+        lots: Array.isArray(item.lots) ? item.lots.length : 0,
+        unit: item.unit,
+      } : { id, name: id, qty: 0, lots: 0 };
+    }),
+    references: applied.referenceCounts,
+    referenceDetails: applied.referenceDetails,
+  };
 }
