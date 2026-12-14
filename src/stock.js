@@ -100,7 +100,7 @@ export function listChanged(prev, next) {
   return false;
 }
 
-function makeEntry({ type, qty, note, by, balance, editTag, priceNote, refBatch, refSale, lotIds, direction }) {
+function makeEntry({ type, qty, note, by, balance, editTag, priceNote, refBatch, refSale, lotIds, direction, godownId }) {
   const entry = {
     id: uid(),
     type,
@@ -115,6 +115,7 @@ function makeEntry({ type, qty, note, by, balance, editTag, priceNote, refBatch,
   if (refBatch) entry.refBatch = refBatch;
   if (refSale) entry.refSale = refSale;
   if (lotIds && lotIds.length) entry.lotIds = [...lotIds];
+  if (godownId) entry.godownId = godownId;
   if (type === "reversal") entry.direction = direction === "out" ? "out" : "in";
   if (entry.balance < 0) entry.negative = true;
   return entry;
@@ -194,7 +195,7 @@ export function consumeMaterial(item, qtyNeeded) {
 
 // A raw-material receipt always opens its own lot at an explicit price.
 // Missing price does not merge into the previous lot.
-export function addStockInLot(item, qty, price) {
+export function addStockInLot(item, qty, price, extra) {
   if (item.category !== "Raw material") {
     return { qty: round2((item.qty || 0) + qty), lots: item.lots || null, rejected: false, lot: null };
   }
@@ -212,6 +213,9 @@ export function addStockInLot(item, qty, price) {
     });
   }
   const created = { id: uid(), qty: round2(qty), price: numeric, date: new Date().toISOString() };
+  if (extra && extra.mfgDate) created.mfgDate = extra.mfgDate;
+  if (extra && extra.expiryDate) created.expiryDate = extra.expiryDate;
+  if (extra && extra.godownId) created.godownId = extra.godownId;
   lots.push(created);
   return { qty: round2((item.qty || 0) + qty), lots, rejected: false, lot: created };
 }
@@ -230,6 +234,7 @@ export function stockIn(item, qty, enteredPrice, opts = {}) {
           note: "Stock in",
           by: opts.by,
           balance: added.qty,
+          godownId: opts.godownId,
         }),
       }),
     };
@@ -246,7 +251,7 @@ export function stockIn(item, qty, enteredPrice, opts = {}) {
     if (!(price > 0)) return { ok: false, reason: "no-rate" };
   }
 
-  const added = addStockInLot(item, qty, price);
+  const added = addStockInLot(item, qty, price, opts);
   if (added.rejected) return { ok: false, reason: "price" };
   const priceNote = opts.canViewCosting
     ? `₹${price}/${item.unit} (${fromLastRate ? "last purchase rate" : "new lot"})`
@@ -265,6 +270,7 @@ export function stockIn(item, qty, enteredPrice, opts = {}) {
         by: opts.by,
         balance: added.qty,
         priceNote,
+        godownId: opts.godownId,
       }),
     }),
   };
@@ -285,6 +291,7 @@ export function stockOut(item, qty, opts = {}) {
       by: opts.by,
       balance: consumed.newQty,
       priceNote,
+      godownId: opts.godownId,
     }),
   });
 }
@@ -1394,7 +1401,7 @@ export function applyGoodsReceipt(grn, items, sharedItems, actorName) {
     let lotId = null;
     let rejected = false;
     books.updateId(line.itemId, (original) => {
-      const added = addStockInLot(original, qty, rate);
+      const added = addStockInLot(original, qty, rate, line);
       if (added.rejected) {
         rejected = true;
         return original;
@@ -1406,14 +1413,15 @@ export function applyGoodsReceipt(grn, items, sharedItems, actorName) {
           ...grn,
           invoiceNo: grn.number || grn.invoiceNo || null,
         }, rate)),
-        historyEntry: makeEntry({
-          type: "in",
-          qty,
-          note: `GRN ${grn.number || "—"} — ${grn.supplierName || "supplier"}`.replace(/\s+/g, " ").trim(),
-          by: actorName,
-          balance: added.qty,
-          priceNote: `₹${rate}/${original.unit || line.unit || ""}`.trim(),
-        }),
+          historyEntry: makeEntry({
+            type: "in",
+            qty,
+            note: `GRN ${grn.number || "—"} — ${grn.supplierName || "supplier"}`.replace(/\s+/g, " ").trim(),
+            by: actorName,
+            balance: added.qty,
+            priceNote: `₹${rate}/${original.unit || line.unit || ""}`.trim(),
+            godownId: line.godownId,
+          }),
       };
       if (original.category === "Raw material") changes.lots = added.lots;
       return stampItem(original, changes);
@@ -1460,6 +1468,7 @@ export function applyChallanStock(challan, items, sharedItems, actorName) {
             balance: consumed.newQty,
             refSale: challan.id,
             priceNote: consumed.unitCostUsed ? `₹${consumed.unitCostUsed.toFixed(2)}/${original.unit || line.unit || ""}` : null,
+            godownId: line.godownId,
           }),
         });
       });
@@ -1482,6 +1491,7 @@ export function applyChallanStock(challan, items, sharedItems, actorName) {
             by: actorName,
             balance: newQty,
             refSale: challan.id,
+            godownId: line.godownId,
           }),
         });
       });
@@ -1562,6 +1572,283 @@ export function applyNoteStock(note, items, sharedItems, actorName) {
     itemsChanged: books.state.itemsChanged,
     sharedChanged: books.state.sharedChanged,
   };
+}
+
+// Reduce only the listed lots. A missing or short lot fails. No new lot is opened.
+export function consumeLotsExact(item, lotsUsed) {
+  const rows = (lotsUsed || []).filter((used) => used && used.lotId && used.qty > 0);
+  const total = round2(rows.reduce((sum, used) => sum + Number(used.qty), 0));
+  if (!Array.isArray(item.lots)) {
+    return { ok: true, qty: round2((item.qty || 0) - total), lots: item.lots == null ? null : item.lots, total };
+  }
+  const lots = item.lots.map((lot) => ({ ...lot }));
+  for (const used of rows) {
+    const lot = lots.find((row) => row.id === used.lotId);
+    if (!lot || lot.qty + 1e-9 < used.qty) return { ok: false, reason: "short" };
+    lot.qty = round2(lot.qty - used.qty);
+  }
+  return { ok: true, qty: round2((item.qty || 0) - total), lots, total };
+}
+
+// Change quantity (and optionally price) on a lot that already exists.
+export function adjustLotQty(item, lotId, delta, price) {
+  if (!Array.isArray(item.lots)) return { ok: false, reason: "no-lots" };
+  const index = item.lots.findIndex((lot) => lot.id === lotId);
+  if (index < 0) return { ok: false, reason: "lot" };
+  const nextQty = round2((item.lots[index].qty || 0) + delta);
+  if (nextQty < -1e-9) return { ok: false, reason: "short" };
+  const lots = item.lots.map((lot, i) => {
+    if (i !== index) return lot;
+    const next = { ...lot, qty: nextQty };
+    if (Number(price) > 0) next.price = Number(price);
+    return next;
+  });
+  return { ok: true, lots, qty: round2((item.qty || 0) + delta) };
+}
+
+function preflightSameLots(lines, items, sharedItems, check) {
+  for (const line of lines) {
+    const item = (items || []).find((row) => row.id === line.itemId) || (sharedItems || []).find((row) => row.id === line.itemId);
+    if (!item) return { ok: false, reason: "missing" };
+    const result = check(item, line);
+    if (result && result.ok === false) return result;
+  }
+  return { ok: true };
+}
+
+function stockResult(books, ok, reason) {
+  if (!ok) return { ok: false, reason: reason || "short" };
+  return {
+    ok: true,
+    nextItems: books.state.items,
+    nextSharedItems: books.state.shared,
+    itemsChanged: books.state.itemsChanged,
+    sharedChanged: books.state.sharedChanged,
+  };
+}
+
+// Cancelling a receipt takes the quantity off the lot the receipt opened.
+export function reverseGoodsReceipt(grn, items, sharedItems, actorName) {
+  const lines = ((grn && grn.lines) || []).filter((line) => line && line.qty > 0);
+  const ready = preflightSameLots(lines, items, sharedItems, (item, line) => {
+    if (line.lotId && Array.isArray(item.lots)) {
+      const lot = item.lots.find((row) => row.id === line.lotId);
+      if (!lot || lot.qty + 1e-9 < line.qty) return { ok: false, reason: "short" };
+    }
+    return { ok: true };
+  });
+  if (!ready.ok) return ready;
+  const books = openBooks(items || [], sharedItems || []);
+  for (const line of lines) {
+    let failed = false;
+    books.updateId(line.itemId, (original) => {
+      if (line.lotId && Array.isArray(original.lots)) {
+        const adjusted = adjustLotQty(original, line.lotId, -line.qty);
+        if (!adjusted.ok) {
+          failed = true;
+          return original;
+        }
+        return stampItem(original, {
+          qty: adjusted.qty,
+          lots: adjusted.lots,
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "out",
+            qty: line.qty,
+            note: `Reversed — GRN ${grn.number || ""}`.trim(),
+            by: actorName,
+            balance: adjusted.qty,
+            lotIds: [line.lotId],
+          }),
+        });
+      }
+      const qty = round2((original.qty || 0) - line.qty);
+      return stampItem(original, {
+        qty,
+        historyEntry: makeEntry({
+          type: "reversal",
+          direction: "out",
+          qty: line.qty,
+          note: `Reversed — GRN ${grn.number || ""}`.trim(),
+          by: actorName,
+          balance: qty,
+        }),
+      });
+    });
+    if (failed) return { ok: false, reason: "short" };
+  }
+  return stockResult(books, true);
+}
+
+// Put a challan's quantity back on the lots it left. Finished goods have no lots.
+export function reverseChallanStock(challan, items, sharedItems, actorName) {
+  const lines = ((challan && challan.lines) || []).filter((line) => line && line.posted !== false && line.qty > 0);
+  const books = openBooks(items || [], sharedItems || []);
+  for (const line of lines) {
+    if (!books.findId(line.itemId)) return { ok: false, reason: "missing" };
+    books.updateId(line.itemId, (original) => {
+      if (Array.isArray(original.lots) && line.lotsUsed) {
+        const restored = restoreLotsExact(original, line.qty, line.unitCostUsed, line.lotsUsed);
+        return stampItem(original, {
+          qty: restored.qty,
+          lots: restored.lots,
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "in",
+            qty: line.qty,
+            note: `Reversed — challan ${challan.number || ""}`.trim(),
+            by: actorName,
+            balance: restored.qty,
+            lotIds: restored.lotIds,
+          }),
+        });
+      }
+      const qty = round2((original.qty || 0) + line.qty);
+      return stampItem(original, {
+        qty,
+        historyEntry: makeEntry({
+          type: "reversal",
+          direction: "in",
+          qty: line.qty,
+          note: `Reversed — challan ${challan.number || ""}`.trim(),
+          by: actorName,
+          balance: qty,
+        }),
+      });
+    });
+  }
+  return stockResult(books, true);
+}
+
+export function reverseNoteStock(note, items, sharedItems, actorName) {
+  const lines = ((note && note.lines) || []).filter((line) => line && line.effect === "return" && line.qty > 0);
+  const customer = note && note.partyKind !== "supplier" && note.kind === "credit";
+  const supplier = note && note.partyKind === "supplier" && note.kind === "debit";
+  if (customer) {
+    const ready = preflightSameLots(lines, items, sharedItems, (item, line) => consumeLotsExact(item, line.lotsUsed || (line.lotId ? [{ lotId: line.lotId, qty: line.qty }] : [])));
+    if (!ready.ok) return ready;
+  }
+  const books = openBooks(items || [], sharedItems || []);
+  for (const line of lines) {
+    if (!books.findId(line.itemId)) continue;
+    if (customer) {
+      let failed = false;
+      books.updateId(line.itemId, (original) => {
+        const taken = consumeLotsExact(original, line.lotsUsed || (line.lotId ? [{ lotId: line.lotId, qty: line.qty }] : []));
+        if (!taken.ok) {
+          failed = true;
+          return original;
+        }
+        return stampItem(original, {
+          qty: taken.qty,
+          ...(taken.lots != null ? { lots: taken.lots } : {}),
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "out",
+            qty: line.qty,
+            note: `Reversed — credit note ${note.number || ""}`.trim(),
+            by: actorName,
+            balance: taken.qty,
+            lotIds: (line.lotsUsed || []).map((row) => row.lotId),
+          }),
+        });
+      });
+      if (failed) return { ok: false, reason: "short" };
+    } else if (supplier) {
+      books.updateId(line.itemId, (original) => {
+        const used = line.lotId ? [{ lotId: line.lotId, qty: line.qty }] : (line.lotsUsed || null);
+        if (Array.isArray(original.lots)) {
+          const restored = restoreLotsExact(original, line.qty, line.rate, used);
+          return stampItem(original, {
+            qty: restored.qty,
+            lots: restored.lots,
+            historyEntry: makeEntry({
+              type: "reversal",
+              direction: "in",
+              qty: line.qty,
+              note: `Reversed — debit note ${note.number || ""}`.trim(),
+              by: actorName,
+              balance: restored.qty,
+              lotIds: restored.lotIds,
+            }),
+          });
+        }
+        const qty = round2((original.qty || 0) + line.qty);
+        return stampItem(original, {
+          qty,
+          historyEntry: makeEntry({
+            type: "reversal",
+            direction: "in",
+            qty: line.qty,
+            note: `Reversed — debit note ${note.number || ""}`.trim(),
+            by: actorName,
+            balance: qty,
+          }),
+        });
+      });
+    }
+  }
+  return stockResult(books, true);
+}
+
+// Edit a receipt by the quantity difference on the same lot. A higher quantity
+// does not open a second lot.
+export function reviseGoodsReceipt(original, nextLines, items, sharedItems, actorName) {
+  const lines = nextLines || [];
+  const ready = preflightSameLots(original.lines || [], items, sharedItems, (item, line) => {
+    const next = lines.find((row) => row.id === line.id) || line;
+    const delta = round2((Number(next.qty) || 0) - (Number(line.qty) || 0));
+    const price = Number(next.rate) > 0 && Number(next.rate) !== Number(line.rate) ? Number(next.rate) : null;
+    if (!delta && !price) return { ok: true };
+    if (!line.lotId) return { ok: true };
+    return adjustLotQty(item, line.lotId, delta, price);
+  });
+  if (!ready.ok) return ready;
+  const books = openBooks(items || [], sharedItems || []);
+  const posted = [];
+  for (const line of original.lines || []) {
+    const next = lines.find((row) => row.id === line.id);
+    if (!next) continue;
+    const delta = round2((Number(next.qty) || 0) - (Number(line.qty) || 0));
+    const price = Number(next.rate) > 0 ? Number(next.rate) : line.rate;
+    if (!books.findId(line.itemId) || (!delta && price === line.rate)) {
+      posted.push({ ...line, ...next, qty: Number(next.qty) || line.qty, rate: price });
+      continue;
+    }
+    books.updateId(line.itemId, (item) => {
+      if (line.lotId && Array.isArray(item.lots)) {
+        const adjusted = adjustLotQty(item, line.lotId, delta, price !== line.rate ? price : null);
+        if (!adjusted.ok) return item;
+        return stampItem(item, {
+          qty: adjusted.qty,
+          lots: adjusted.lots,
+          historyEntry: makeEntry({
+            type: delta < 0 ? "reversal" : "in",
+            direction: delta < 0 ? "out" : undefined,
+            qty: Math.abs(delta) || 0,
+            note: `Edited — GRN ${original.number || ""}`.trim(),
+            by: actorName,
+            balance: adjusted.qty,
+            lotIds: [line.lotId],
+          }),
+        });
+      }
+      const qty = round2((item.qty || 0) + delta);
+      return stampItem(item, {
+        qty,
+        historyEntry: makeEntry({
+          type: delta < 0 ? "reversal" : "in",
+          direction: delta < 0 ? "out" : undefined,
+          qty: Math.abs(delta),
+          note: `Edited — GRN ${original.number || ""}`.trim(),
+          by: actorName,
+          balance: qty,
+        }),
+      });
+    });
+    posted.push({ ...line, qty: Number(next.qty), rate: price });
+  }
+  return { ...stockResult(books, true), lines: posted };
 }
 
 export const PURCHASE_JUMP = 0.05;

@@ -188,6 +188,7 @@ export function supplierParties(suppliers) {
 export function receivedByLine(docs, linkKey) {
   const map = {};
   for (const doc of docs || []) {
+    if (doc && doc.cancelled) continue;
     for (const line of (doc && doc.lines) || []) {
       const id = line[linkKey];
       if (!id) continue;
@@ -269,6 +270,7 @@ export function openSourceLines(sourceDocs, usedDocs, linkKey) {
 export function returnedQty(sourceLineId, notes, partyKind) {
   let qty = 0;
   for (const note of notes || []) {
+    if (!note || note.cancelled) continue;
     const counts = partyKind === "supplier" ? note.kind === "debit" : note.kind === "credit";
     if (!counts) continue;
     for (const line of note.lines || []) {
@@ -393,6 +395,7 @@ export function buildPartyLedger({
 
   if (partyKind === "customer") {
     for (const invoice of invoices) {
+      if (!invoice || invoice.cancelled) continue;
       if (!sameParty(invoice, party, "customer") || !dated(invoice.date, asOf)) continue;
       const amount = invoiceAmount(invoice);
       if (!(amount > 0)) continue;
@@ -420,6 +423,7 @@ export function buildPartyLedger({
     }
   } else {
     for (const bill of bills) {
+      if (!bill || bill.cancelled) continue;
       if (!sameParty(bill, party, "supplier") || !dated(bill.date, asOf)) continue;
       const amount = billAmount(bill);
       if (!(amount > 0)) continue;
@@ -450,6 +454,7 @@ export function buildPartyLedger({
   }
 
   for (const note of notes) {
+    if (!note || note.cancelled) continue;
     if (!sameParty(note, party, partyKind) || !dated(note.date, asOf)) continue;
     const amount = noteAmount(note);
     if (!(amount > 0)) continue;
@@ -467,6 +472,7 @@ export function buildPartyLedger({
   }
 
   for (const voucher of vouchers) {
+    if (!voucher || voucher.cancelled) continue;
     if (!sameParty(voucher, party, partyKind) || !dated(voucher.date, asOf)) continue;
     const amount = round2(Number(voucher.amount) || 0);
     if (!(amount > 0)) continue;
@@ -505,6 +511,7 @@ export function buildPartyLedger({
   const openDocs = [];
   if (partyKind === "customer") {
     for (const invoice of invoices) {
+      if (!invoice || invoice.cancelled) continue;
       if (!sameParty(invoice, party, "customer") || !dated(invoice.date, asOf)) continue;
       const amount = invoiceAmount(invoice);
       if (amount > 0) openDocs.push({ docId: invoice.id, date: invoice.date || "", number: invoice.number || "", particular: `Invoice ${invoice.number || ""}`.trim(), amount });
@@ -516,6 +523,7 @@ export function buildPartyLedger({
     }
   } else {
     for (const bill of bills) {
+      if (!bill || bill.cancelled) continue;
       if (!sameParty(bill, party, "supplier") || !dated(bill.date, asOf)) continue;
       const amount = billAmount(bill);
       if (amount > 0) openDocs.push({ docId: bill.id, date: bill.date || "", number: bill.number || "", particular: `Bill ${bill.number || ""}`.trim(), amount });
@@ -527,8 +535,8 @@ export function buildPartyLedger({
     }
   }
 
-  const partyVouchers = (vouchers || []).filter((voucher) => sameParty(voucher, party, partyKind) && dated(voucher.date, asOf));
-  const partyNotes = (notes || []).filter((note) => sameParty(note, party, partyKind) && dated(note.date, asOf));
+  const partyVouchers = (vouchers || []).filter((voucher) => voucher && !voucher.cancelled && sameParty(voucher, party, partyKind) && dated(voucher.date, asOf));
+  const partyNotes = (notes || []).filter((note) => note && !note.cancelled && sameParty(note, party, partyKind) && dated(note.date, asOf));
   const billRows = [];
   for (const doc of openDocs) {
     let settled = 0;

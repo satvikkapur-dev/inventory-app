@@ -38,6 +38,9 @@ import {
   recipeChoices,
 } from "./masters";
 import { AccountsDesk, SalesDesk } from "./books.jsx";
+import { AuditScreen, BooksScreen, CorrectionsScreen, DailySummaryScreen, ExpiryScreen, GodownScreen, RemindersScreen, ReportsScreen } from "./phase2.jsx";
+import { cancelBlocker, godownList, moduleAccess, periodLocked, prepareCancel, prepareEdit, toBaseQty, auditEntry } from "./phase2.js";
+import { reverseChallanStock, reverseGoodsReceipt, reverseNoteStock, reviseGoodsReceipt } from "./stock";
 import {
   buildInvoiceHTML,
   buildPartyLedger,
@@ -768,6 +771,11 @@ const EMPTY_BOOKS = {
   invoices: [],
   vouchers: [],
   notes: [],
+  journals: [],
+  accounts: [],
+  godowns: [],
+  transfers: [],
+  periodLock: null,
 };
 
 function useBooks(brand) {
@@ -787,6 +795,11 @@ function useBooks(brand) {
         invoices: data.invoices || [],
         vouchers: data.vouchers || [],
         notes: data.notes || [],
+        journals: data.journals || [],
+        accounts: data.accounts || [],
+        godowns: data.godowns || [],
+        transfers: data.transfers || [],
+        periodLock: data.periodLock || null,
       });
     }, (err) => {
       console.error(`Firestore read failed (books/${brand})`, err);
@@ -1068,6 +1081,8 @@ function ItemForm({ accent, name, canEnterPrice, onAdd, onClose }) {
   const [shared, setShared] = useState(false);
   const [costPerUnit, setCostPerUnit] = useState("");
   const [capacityKg, setCapacityKg] = useState("");
+  const [altUnit, setAltUnit] = useState("");
+  const [altFactor, setAltFactor] = useState("");
 
   const submit = () => {
     if (!nm.trim() || !qty || !threshold) return;
@@ -1095,6 +1110,7 @@ function ItemForm({ accent, name, canEnterPrice, onAdd, onClose }) {
       history: [
         { id: uid(), type: "in", qty: q, date: new Date().toISOString(), note: "Initial stock", by: name, balance: q },
       ],
+      ...(altUnit.trim() && Number(altFactor) > 0 ? { altUnit: altUnit.trim(), altFactor: Number(altFactor) } : {}),
     });
     onClose();
   };
@@ -1116,6 +1132,8 @@ function ItemForm({ accent, name, canEnterPrice, onAdd, onClose }) {
         <select value={unit} onChange={(e) => setUnit(e.target.value)} className={inputCls}>
           {UNITS.map((u) => <option key={u}>{u}</option>)}
         </select>
+        <input placeholder="Alternate unit (optional)" value={altUnit} onChange={(e) => setAltUnit(e.target.value)} className={inputCls} />
+        <input placeholder="1 alternate = this many base units" type="number" value={altFactor} onChange={(e) => setAltFactor(e.target.value)} className={inputCls} />
         <div className="col-span-2"><input placeholder="Reorder below" type="number" value={threshold} onChange={(e) => setThreshold(e.target.value)} className={inputCls} /></div>
 
         {canEnterPrice && (
@@ -1162,6 +1180,8 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
   const [shared, setShared] = useState(!!item.shared);
   const [costPerUnit, setCostPerUnit] = useState(item.costPerUnit != null ? String(item.costPerUnit) : "");
   const [capacityKg, setCapacityKg] = useState(item.capacityKg != null ? String(item.capacityKg) : "");
+  const [altUnit, setAltUnit] = useState(item.altUnit || "");
+  const [altFactor, setAltFactor] = useState(item.altFactor ? String(item.altFactor) : "");
   const [lots, setLots] = useState(item.lots ? item.lots.map((l) => ({ ...l })) : []);
   const [newLotQty, setNewLotQty] = useState("");
   const [newLotPrice, setNewLotPrice] = useState("");
@@ -1181,7 +1201,7 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
     if (!nm.trim() || !threshold) return;
     const usingLots = showLots && lots.length > 0;
     const totalLotQty = lots.reduce((s, l) => s + Number(l.qty || 0), 0);
-    onSave({
+    const next = {
       ...item,
       name: nm.trim(),
       category,
@@ -1197,7 +1217,15 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
         contact: supplierContact.trim(),
         leadTime: leadTime ? Number(leadTime) : null,
       },
-    });
+    };
+    if (altUnit.trim() && Number(altFactor) > 0) {
+      next.altUnit = altUnit.trim();
+      next.altFactor = Number(altFactor);
+    } else {
+      delete next.altUnit;
+      delete next.altFactor;
+    }
+    onSave(next);
     onClose();
   };
 
@@ -1219,6 +1247,8 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
           {UNITS.map((u) => <option key={u}>{u}</option>)}
         </select>
         <input placeholder="Reorder below" type="number" value={threshold} onChange={(e) => setThreshold(e.target.value)} className={inputCls} />
+        <input placeholder="Alternate unit (optional)" value={altUnit} onChange={(e) => setAltUnit(e.target.value)} className={inputCls} />
+        <input placeholder="1 alternate = this many base units" type="number" value={altFactor} onChange={(e) => setAltFactor(e.target.value)} className={inputCls} />
 
         {!showLots && canViewCosting && (
           <div className="col-span-2"><input placeholder="Cost per unit (₹)" type="number" value={costPerUnit} onChange={(e) => setCostPerUnit(e.target.value)} className={inputCls} /></div>
@@ -1330,10 +1360,14 @@ function MovementRow({ h, showItem, canViewCosting, unit }) {
   );
 }
 
-function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, batches, sales, brandLabel, onUpdate, onDelete }) {
+function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, batches, sales, brandLabel, onUpdate, onDelete, godowns = [] }) {
   const [open, setOpen] = useState(false);
   const [activeAction, setActiveAction] = useState(null);
   const [moveQty, setMoveQty] = useState("");
+  const [moveUnit, setMoveUnit] = useState(item.unit);
+  const [godownId, setGodownId] = useState("");
+  const [mfgDate, setMfgDate] = useState("");
+  const [expiryDate, setExpiryDate] = useState("");
   const [lotPrice, setLotPrice] = useState("");
   const [moveError, setMoveError] = useState("");
   const [editing, setEditing] = useState(false);
@@ -1408,12 +1442,20 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
   }, [batches, sales, item.name, isFinishedGood]);
 
   const move = (type) => {
-    const q = Number(moveQty);
-    if (!q || q <= 0) return;
+    const entered = toBaseQty(item, Number(moveQty), moveUnit);
+    if (!entered.ok || !(entered.qty > 0)) return;
+    const q = entered.qty;
     setMoveError("");
 
     if (type === "in") {
-      const result = stockIn(item, q, lotPrice, { canEnterPrice, canViewCosting, by: name });
+      const result = stockIn(item, q, lotPrice, {
+        canEnterPrice,
+        canViewCosting,
+        by: name,
+        ...(godownId ? { godownId } : {}),
+        ...(mfgDate ? { mfgDate } : {}),
+        ...(expiryDate ? { expiryDate } : {}),
+      });
       if (!result.ok) {
         setMoveError(result.reason === "no-rate"
           ? "No purchase price on file. Someone with price access needs to stock this in."
@@ -1422,7 +1464,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
       }
       onUpdate(result.item);
     } else {
-      onUpdate(stockOut(item, q, { by: name, canViewCosting }));
+      onUpdate(stockOut(item, q, { by: name, canViewCosting, ...(godownId ? { godownId } : {}) }));
     }
     setMoveQty("");
     setLotPrice("");
@@ -1617,7 +1659,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
               <div className="flex gap-2">
                 <input
                   autoFocus
-                  placeholder={`Qty in ${item.unit}`}
+                  placeholder={`Qty in ${moveUnit || item.unit}`}
                   type="number"
                   inputMode="decimal"
                   value={moveQty}
@@ -1655,6 +1697,24 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
                     ? `Recorded as a new lot at the last purchase rate, ₹${latestPurchasePrice(item)}/${item.unit}.`
                     : "No purchase price on file. Someone with price access needs to stock this in."}
                 </p>
+              )}
+              {item.altUnit && Number(item.altFactor) > 0 && (
+                <select value={moveUnit} onChange={(e) => setMoveUnit(e.target.value)} className={inputCls}>
+                  <option value={item.unit}>{item.unit}</option>
+                  <option value={item.altUnit}>{item.altUnit} (= {item.altFactor} {item.unit})</option>
+                </select>
+              )}
+              {godowns.length > 0 && (
+                <select value={godownId} onChange={(e) => setGodownId(e.target.value)} className={inputCls}>
+                  <option value="">Main store</option>
+                  {godowns.filter((row) => !row.isDefault).map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
+                </select>
+              )}
+              {activeAction === "in" && item.category === "Raw material" && (
+                <div className="grid grid-cols-2 gap-2">
+                  <input type="date" value={mfgDate} onChange={(e) => setMfgDate(e.target.value)} className={inputCls} />
+                  <input type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} className={inputCls} />
+                </div>
               )}
               {moveError && <p className="text-[10px]" style={{ color: "#D1453B" }}>{moveError}</p>}
             </div>
@@ -1799,6 +1859,8 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
   const [newUnit, setNewUnit] = useState(editingBatch?.outputUnit || "kg");
   const [batchNumber, setBatchNumber] = useState(editingBatch?.batchNumber || "");
   const [date, setDate] = useState(editingBatch?.date || todayStr());
+  const [mfgDate, setMfgDate] = useState(editingBatch?.mfgDate || "");
+  const [expiryDate, setExpiryDate] = useState(editingBatch?.expiryDate || "");
   const [machineNumber, setMachineNumber] = useState(editingBatch?.machineNumber || "");
   const [outputQty, setOutputQty] = useState(editingBatch ? String(editingBatch.outputQty) : "");
   // Once the output qty has an explicit value (typed by hand, restored from
@@ -1943,6 +2005,8 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
     }
     if (processNotes.trim()) payload.processNotes = processNotes.trim();
     else delete payload.processNotes;
+    if (mfgDate) payload.mfgDate = mfgDate;
+    if (expiryDate) payload.expiryDate = expiryDate;
     onSubmit(payload);
     onClose();
   };
@@ -2027,6 +2091,8 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
         </div>
         <input placeholder="Batch number" value={batchNumber} onChange={(e) => setBatchNumber(e.target.value)} className={inputCls} />
         <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} />
+        <input type="date" value={mfgDate} onChange={(e) => setMfgDate(e.target.value)} className={inputCls} title="Mfg date (optional)" />
+        <input type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} className={inputCls} title="Expiry (optional)" />
         <input placeholder="Machine number" value={machineNumber} onChange={(e) => setMachineNumber(e.target.value)} className={inputCls} />
         <div>
           <div className="flex gap-2">
@@ -4414,6 +4480,7 @@ function AuthenticatedApp() {
   };
   const books = booksByBrand[brand].books;
   const saveBooks = booksByBrand[brand].save;
+  const { rows: auditEntries, save: saveAudit } = useBrandDoc("audit", brand, "entries");
   const mastersByBrand = {
     urbnfettch: { recipes: urbnfettchRecipes, suppliers: urbnfettchSuppliers, purchases: urbnfettchPurchases },
     homecare: { recipes: homecareRecipes, suppliers: homecareSuppliers, purchases: homecarePurchases },
@@ -4445,6 +4512,7 @@ function AuthenticatedApp() {
   const canEditSales = isBoss || !!session?.canEditSales;
   const canIssueSample = isBoss || !!session?.canIssueSample;
   const canBackupData = isBoss || !!session?.canBackupData;
+  const access = moduleAccess(session);
   const isLabOnly = session?.role === "lab";
   const isHomecareOrdersOnly = session?.role === "homecare_orders";
   const canSeeLabTab = canViewCosting || isLabOnly;
@@ -4464,6 +4532,14 @@ function AuthenticatedApp() {
     sales: { label: "Sales", icon: ShoppingCart },
     billing: { label: "Billing", icon: FileText },
     accounts: { label: "Accounts", icon: Wallet },
+    today: { label: "Today", icon: CalendarClock },
+    reminders: { label: "Reminders", icon: MessageCircle },
+    books: { label: "Books", icon: BookOpen },
+    reports: { label: "Reports", icon: FileText },
+    corrections: { label: "Corrections", icon: Pencil },
+    godowns: { label: "Godowns", icon: Layers },
+    expiry: { label: "Expiry", icon: CalendarClock },
+    audit: { label: "Audit", icon: Shield },
     lab: { label: canSeeLabTab ? "Lab" : "Samples", icon: canSeeLabTab ? FlaskConical : Inbox },
     history: { label: "History", icon: HistoryIcon },
     logins: { label: "Logins", icon: Shield },
@@ -4474,9 +4550,9 @@ function AuthenticatedApp() {
     ? [{ key: "orders", label: "Orders", icon: ClipboardList, tabs: ["orders"] }]
     : [
         ...(isBoss ? [{ key: "dashboard", label: "Dashboard", icon: LayoutDashboard, tabs: ["dashboard", "overview", "stocklist"] }] : []),
-        { key: "operations", label: "Operations", icon: Layers, tabs: ["orders", "items", "production", "recipes", ...(canEnterPrice ? ["purchases"] : []), ...(canViewCosting ? ["costing"] : [])] },
+        { key: "operations", label: "Operations", icon: Layers, tabs: ["orders", "items", "production", "recipes", "godowns", "expiry", ...(access.purchases ? ["purchases"] : []), ...(access.reports ? ["costing"] : [])] },
         { key: "sales", label: "Sales", icon: ShoppingCart, tabs: ["sales", "billing"] },
-        { key: "accounts", label: "Accounts", icon: Wallet, tabs: ["accounts"] },
+        { key: "accounts", label: "Accounts", icon: Wallet, tabs: ["accounts", "today", "reminders", ...(access.reports ? ["books", "reports"] : []), "corrections", ...(access.admin ? ["audit"] : [])] },
         ...(canSeeLabTab || samplesOnly ? [{ key: "lab", label: TAB_META.lab.label, icon: TAB_META.lab.icon, tabs: ["lab"] }] : []),
         { key: "records", label: "Records", icon: HistoryIcon, tabs: isBoss ? ["history", "logins"] : ["history"] },
       ];
@@ -4906,6 +4982,7 @@ function AuthenticatedApp() {
   };
 
   const postPurchaseOrder = (draft) => {
+    if (!dateAllowed(draft.date)) return false;
     const order = {
       id: uid(),
       number: docNumber(books.purchaseOrders, draft.date, "PO"),
@@ -4917,9 +4994,11 @@ function AuthenticatedApp() {
       createdAt: new Date().toISOString(),
     };
     saveBooks({ purchaseOrders: [order, ...books.purchaseOrders] });
+    recordAudit("create", "po", order.id, null, order);
   };
 
   const postGoodsReceipt = (draft) => {
+    if (!dateAllowed(draft.date)) return false;
     const po = books.purchaseOrders.find((row) => row.id === draft.poId);
     const plan = planGoodsReceipt(po, books.goodsReceipts, draft.lines);
     if (!plan.ok) return rejectPlan(plan);
@@ -4949,9 +5028,11 @@ function AuthenticatedApp() {
       sharedItems: result.nextSharedItems,
       books: { goodsReceipts: [{ ...grn, lines }, ...books.goodsReceipts] },
     });
+    recordAudit("create", "grn", grn.id, null, { ...grn, lines });
   };
 
   const postPurchaseBill = (draft) => {
+    if (!dateAllowed(draft.date)) return false;
     const mine = books.goodsReceipts.filter((grn) => grn.supplierId === draft.supplierId);
     const plan = planPurchaseBill(mine, books.purchaseBills, draft.lines);
     if (!plan.ok) return rejectPlan(plan);
@@ -4973,24 +5054,27 @@ function AuthenticatedApp() {
       createdAt: new Date().toISOString(),
     };
     saveBooks({ purchaseBills: [bill, ...books.purchaseBills] });
+    recordAudit("create", "bill", bill.id, null, bill);
   };
 
   const postSalesOrder = (draft) => {
-    saveBooks({
-      salesOrders: [{
-        id: uid(),
-        number: docNumber(books.salesOrders, draft.date, "SO"),
-        date: draft.date,
-        customerId: draft.customerId || null,
-        customerName: draft.customerName,
-        lines: draft.lines,
-        by: session.name,
-        createdAt: new Date().toISOString(),
-      }, ...books.salesOrders],
-    });
+    if (!dateAllowed(draft.date)) return false;
+    const order = {
+      id: uid(),
+      number: docNumber(books.salesOrders, draft.date, "SO"),
+      date: draft.date,
+      customerId: draft.customerId || null,
+      customerName: draft.customerName,
+      lines: draft.lines,
+      by: session.name,
+      createdAt: new Date().toISOString(),
+    };
+    saveBooks({ salesOrders: [order, ...books.salesOrders] });
+    recordAudit("create", "so", order.id, null, order);
   };
 
   const postChallan = (draft) => {
+    if (!dateAllowed(draft.date)) return false;
     const order = books.salesOrders.find((row) => row.id === draft.soId);
     const plan = planChallan(order, books.challans, draft.lines);
     if (!plan.ok) return rejectPlan(plan);
@@ -5017,9 +5101,11 @@ function AuthenticatedApp() {
       sharedItems: result.nextSharedItems,
       books: { challans: [{ ...challan, lines }, ...books.challans] },
     });
+    recordAudit("create", "challan", challan.id, null, { ...challan, lines });
   };
 
   const postInvoice = (draft) => {
+    if (!dateAllowed(draft.date)) return false;
     const mine = books.challans.filter((challan) => (draft.customerId ? challan.customerId === draft.customerId : challan.customerName === draft.customerName));
     const plan = planSalesInvoice(mine, books.invoices, draft.lines);
     if (!plan.ok) return rejectPlan(plan);
@@ -5028,22 +5114,23 @@ function AuthenticatedApp() {
       const challan = mine.find((row) => (row.lines || []).some((item) => item.id === line.challanLineId));
       if (challan && !challanIds.includes(challan.id)) challanIds.push(challan.id);
     });
-    saveBooks({
-      invoices: [{
-        id: uid(),
-        number: docNumber(books.invoices, draft.date, ""),
-        date: draft.date,
-        customerId: draft.customerId || null,
-        customerName: draft.customerName,
-        challanIds,
-        lines: plan.lines.map((line) => ({ ...line, id: uid() })),
-        by: session.name,
-        createdAt: new Date().toISOString(),
-      }, ...books.invoices],
-    });
+    const invoice = {
+      id: uid(),
+      number: docNumber(books.invoices, draft.date, ""),
+      date: draft.date,
+      customerId: draft.customerId || null,
+      customerName: draft.customerName,
+      challanIds,
+      lines: plan.lines.map((line) => ({ ...line, id: uid() })),
+      by: session.name,
+      createdAt: new Date().toISOString(),
+    };
+    saveBooks({ invoices: [invoice, ...books.invoices] });
+    recordAudit("create", "invoice", invoice.id, null, invoice);
   };
 
   const postVoucher = (draft) => {
+    if (!dateAllowed(draft.date)) return false;
     const ledger = buildPartyLedger({
       party: draft.party,
       partyKind: draft.partyKind,
@@ -5057,26 +5144,27 @@ function AuthenticatedApp() {
     });
     const plan = planVoucher({ amount: draft.amount, allocations: draft.allocations, openBills: ledger.bills });
     if (!plan.ok) return rejectPlan(plan);
-    saveBooks({
-      vouchers: [{
-        id: uid(),
-        type: draft.type,
-        number: docNumber(books.vouchers, draft.date, draft.type === "payment" ? "PV" : "RV"),
-        date: draft.date,
-        partyKind: draft.partyKind,
-        partyId: draft.partyId || null,
-        partyName: draft.partyName,
-        amount: round2(Number(draft.amount) || 0),
-        mode: draft.mode || "cash",
-        ref: (draft.ref || "").trim(),
-        allocations: plan.allocations,
-        by: session.name,
-        createdAt: new Date().toISOString(),
-      }, ...books.vouchers],
-    });
+    const voucher = {
+      id: uid(),
+      type: draft.type,
+      number: docNumber(books.vouchers, draft.date, draft.type === "payment" ? "PV" : "RV"),
+      date: draft.date,
+      partyKind: draft.partyKind,
+      partyId: draft.partyId || null,
+      partyName: draft.partyName,
+      amount: round2(Number(draft.amount) || 0),
+      mode: draft.mode || "cash",
+      ref: (draft.ref || "").trim(),
+      allocations: plan.allocations,
+      by: session.name,
+      createdAt: new Date().toISOString(),
+    };
+    saveBooks({ vouchers: [voucher, ...books.vouchers] });
+    recordAudit("create", "voucher", voucher.id, null, voucher);
   };
 
   const postNote = (draft) => {
+    if (!dateAllowed(draft.date)) return false;
     let line = null;
     if (draft.effect === "rate") {
       if (!(Number(draft.amount) > 0)) {
@@ -5113,6 +5201,7 @@ function AuthenticatedApp() {
     } else {
       saveBooks(patch);
     }
+    recordAudit("create", "note", note.id, null, note);
   };
 
   const printInvoice = (invoice) => {
@@ -5122,6 +5211,131 @@ function AuthenticatedApp() {
     if (!win) return;
     win.document.write(html);
     win.document.close();
+  };
+
+  const recordAudit = (action, docType, docId, before, after) => {
+    const entry = auditEntry({ by: session?.name, role: session?.role, action, docType, docId, before, after });
+    saveAudit([entry, ...(auditEntries || [])].slice(0, 500));
+  };
+
+  const dateAllowed = (date) => {
+    if (!periodLocked(date, books.periodLock)) return true;
+    window.alert("That date is in a locked period.");
+    return false;
+  };
+
+  const bookField = {
+    po: "purchaseOrders",
+    grn: "goodsReceipts",
+    bill: "purchaseBills",
+    so: "salesOrders",
+    challan: "challans",
+    invoice: "invoices",
+    voucher: "vouchers",
+    note: "notes",
+  };
+
+  const cancelDocument = (kind, doc) => {
+    if (!dateAllowed(doc.date)) return;
+    const reason = cancelBlocker(kind, doc, books);
+    if (reason) {
+      window.alert("This is already used by a later document, so cancel that one first.");
+      return;
+    }
+    let stock = null;
+    if (kind === "grn") stock = reverseGoodsReceipt(doc, items, sharedItems, session.name);
+    else if (kind === "challan") stock = reverseChallanStock(doc, items, sharedItems, session.name);
+    else if (kind === "note") stock = reverseNoteStock(doc, items, sharedItems, session.name);
+    if (stock && !stock.ok) {
+      window.alert("The stock is no longer on the same lots, so this cannot be cancelled.");
+      return;
+    }
+    const next = prepareCancel(doc, session.name, new Date().toISOString());
+    const field = bookField[kind];
+    const patch = { [field]: (books[field] || []).map((row) => (row.id === doc.id ? next : row)) };
+    if (stock) commitDocs({ items: stock.nextItems, sharedItems: stock.nextSharedItems, books: patch });
+    else saveBooks(patch);
+    recordAudit("cancel", kind, doc.id, doc, next);
+  };
+
+  const editGrn = (doc, lines) => {
+    if (!dateAllowed(doc.date)) return;
+    const result = reviseGoodsReceipt(doc, lines, items, sharedItems, session.name);
+    if (!result.ok) {
+      window.alert("That quantity is no longer on the same lot.");
+      return;
+    }
+    const next = prepareEdit(doc, { lines: result.lines }, session.name, new Date().toISOString());
+    commitDocs({
+      items: result.nextItems,
+      sharedItems: result.nextSharedItems,
+      books: { goodsReceipts: books.goodsReceipts.map((row) => (row.id === doc.id ? next : row)) },
+    });
+    recordAudit("edit", "grn", doc.id, doc, next);
+  };
+
+  const editVoucher = (doc, amount) => {
+    if (!dateAllowed(doc.date)) return;
+    const allocated = round2((doc.allocations || []).reduce((sum, row) => sum + (Number(row.amount) || 0), 0));
+    if (amount + 1e-9 < allocated) {
+      window.alert("That amount is less than what is already allocated to bills.");
+      return;
+    }
+    const next = prepareEdit(doc, { amount: round2(amount) }, session.name, new Date().toISOString());
+    saveBooks({ vouchers: (books.vouchers || []).map((row) => (row.id === doc.id ? next : row)) });
+    recordAudit("edit", "voucher", doc.id, doc, next);
+  };
+
+  const saveJournal = (draft) => {
+    if (!dateAllowed(draft.date)) return;
+    const amount = round2(Number(draft.amount) || 0);
+    const voucher = {
+      id: uid(),
+      type: draft.type,
+      number: docNumber(books.journals, draft.date, draft.type === "contra" ? "CV" : draft.type === "journal" ? "JV" : "EV"),
+      date: draft.date,
+      amount,
+      narration: draft.narration || "",
+      accountId: draft.accountId,
+      paidFrom: draft.paidFrom || "cash",
+      fromAccount: draft.fromAccount || draft.paidFrom || "cash",
+      toAccount: draft.toAccount || "bank",
+      by: session.name,
+      createdAt: new Date().toISOString(),
+    };
+    if (draft.type === "journal") {
+      voucher.lines = [
+        { accountId: draft.accountId, debit: amount, credit: 0 },
+        { accountId: draft.paidFrom || "cash", debit: 0, credit: amount },
+      ];
+    }
+    saveBooks({ journals: [voucher, ...(books.journals || [])] });
+    recordAudit("create", draft.type, voucher.id, null, voucher);
+  };
+
+  const saveAccountHead = (head) => {
+    saveBooks({ accounts: [...(books.accounts || []).filter((row) => row.id !== head.id), head] });
+  };
+
+  const saveGodown = (name) => {
+    const row = { id: uid(), name, isDefault: false };
+    const stored = (books.godowns || []).some((item) => item.isDefault || item.id === "main") ? books.godowns : [{ id: "main", name: "Main store", isDefault: true }, ...(books.godowns || [])];
+    saveBooks({ godowns: [...stored, row] });
+    recordAudit("create", "godown", row.id, null, row);
+  };
+
+  const saveTransfer = (draft) => {
+    if (!dateAllowed(draft.date)) return;
+    const transfer = { id: uid(), number: docNumber(books.transfers, draft.date, "GT"), ...draft, by: session.name, createdAt: new Date().toISOString() };
+    saveBooks({ transfers: [transfer, ...(books.transfers || [])] });
+    recordAudit("create", "transfer", transfer.id, null, transfer);
+  };
+
+  const lockPeriod = (until) => {
+    if (!access.admin || !until) return;
+    const periodLock = { until, by: session.name, at: new Date().toISOString() };
+    saveBooks({ periodLock });
+    recordAudit("create", "periodLock", until, books.periodLock, periodLock);
   };
 
   const applyMerge = async (keepId, duplicateIds) => {
@@ -5229,6 +5443,7 @@ function AuthenticatedApp() {
           suppliers: (await readDoc("suppliers", b))?.suppliers || [],
           purchases: (await readDoc("purchases", b))?.purchases || [],
           books: (await readDoc("books", b)) || {},
+          audit: (await readDoc("audit", b))?.entries || [],
         };
       }
       const backup = {
@@ -5312,6 +5527,19 @@ function AuthenticatedApp() {
     if (!isBoss) return;
     saveOrders(orders.filter((o) => o.id !== id));
   };
+
+  useEffect(() => {
+    if (!canBackupData || !session) return;
+    const key = "urbnfettch-auto-backup-date";
+    const today = todayStr();
+    try {
+      if (localStorage.getItem(key) === today) return;
+      localStorage.setItem(key, today);
+    } catch {
+      return;
+    }
+    downloadBackup();
+  }, [canBackupData, session]);
 
   if (!session) return <PinGate onLogin={handleLogin} />;
 
@@ -5513,7 +5741,7 @@ function AuthenticatedApp() {
             )}
             <div className="space-y-2">
               {visible.map((item) => (
-                <ItemCard key={item.id} item={item} accent={meta.accent} name={session.name} isBoss={isBoss} canViewCosting={canViewCosting} canEnterPrice={canEnterPrice} batches={batches} sales={sales} brandLabel={meta.label} onUpdate={updateItem} onDelete={deleteItem} />
+                <ItemCard key={item.id} item={item} accent={meta.accent} name={session.name} isBoss={isBoss} canViewCosting={canViewCosting} canEnterPrice={canEnterPrice} batches={batches} sales={sales} brandLabel={meta.label} godowns={godownList(books.godowns)} onUpdate={updateItem} onDelete={deleteItem} />
               ))}
             </div>
           </>
@@ -5717,6 +5945,22 @@ function AuthenticatedApp() {
             onSaveVoucher={postVoucher}
             onSaveNote={postNote}
           />
+        ) : tab === "today" ? (
+          <DailySummaryScreen sales={sales} vouchers={books.vouchers} batches={batches} items={combined} customers={books.customers} invoices={books.invoices} notes={books.notes} />
+        ) : tab === "reminders" ? (
+          <RemindersScreen accent={meta.accent} customers={books.customers} sales={sales} orders={orders} invoices={books.invoices} vouchers={books.vouchers} notes={books.notes} />
+        ) : tab === "books" && access.reports ? (
+          <BooksScreen accent={meta.accent} books={books} sales={sales} purchases={purchases} onSaveJournal={saveJournal} onSaveAccount={saveAccountHead} />
+        ) : tab === "reports" && access.reports ? (
+          <ReportsScreen accent={meta.accent} books={books} sales={sales} purchases={purchases} items={combined} />
+        ) : tab === "corrections" ? (
+          <CorrectionsScreen accent={meta.accent} books={books} onCancel={cancelDocument} onEditGrn={editGrn} onEditVoucher={editVoucher} />
+        ) : tab === "godowns" ? (
+          <GodownScreen accent={meta.accent} books={books} items={combined} onSaveGodown={saveGodown} onSaveTransfer={saveTransfer} />
+        ) : tab === "expiry" ? (
+          <ExpiryScreen items={combined} batches={batches} />
+        ) : tab === "audit" && access.admin ? (
+          <AuditScreen accent={meta.accent} entries={auditEntries} lock={books.periodLock} onLock={lockPeriod} />
         ) : tab === "lab" ? (
           <>
             {!samplesOnly && (
