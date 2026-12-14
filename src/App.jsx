@@ -1,23 +1,40 @@
 import { useState, useEffect, useMemo } from "react";
-import { doc, onSnapshot, setDoc, getDoc, writeBatch } from "firebase/firestore";
+import { doc, onSnapshot, setDoc, getDoc, writeBatch, runTransaction } from "firebase/firestore";
 import {
   DEFAULT_OVERHEAD_PERCENT,
   GST_RATE,
   applyBatchStock,
   applyFinishedGoodDelta,
+  applyItemMerge,
+  applyPurchase,
   avgCostOf,
   collapseEditHistory,
   computeLaborCost,
   editBatchStock,
+  ensureFinishedGood,
+  flagQcAgainstRecipe,
   historyQtyPrefix,
   latestPurchasePrice,
   listChanged,
   normName,
+  patchSharedItems,
   reverseBatchStock,
   round2,
+  scaleRecipe,
   stockIn,
   stockOut,
 } from "./stock";
+import {
+  BatchQcSummary,
+  CostingDashboard,
+  FinishedGoodPicker,
+  MergeItemsTool,
+  PurchasesScreen,
+  RecipeBook,
+  fillBatchFromRecipe,
+  recentBatchesForProduct,
+  recipeChoices,
+} from "./masters";
 import { onAuthStateChanged, signInAnonymously } from "firebase/auth";
 import { db, auth } from "./firebase";
 import {
@@ -25,7 +42,7 @@ import {
   Truck, Clock, ArrowDownCircle, ArrowUpCircle, RotateCcw, User, History as HistoryIcon,
   Shield, LogIn, Pencil, Factory, UploadCloud, Layers, ShoppingCart, LayoutDashboard, TrendingUp,
   FlaskConical, CheckCircle2, XCircle, Download, ClipboardList, CalendarClock,
-  Inbox, MinusCircle, MessageCircle, Send, Bot, Calculator,
+  Inbox, MinusCircle, MessageCircle, Send, Bot, Calculator, BookOpen, Receipt, GitMerge,
 } from "lucide-react";
 import {
   ResponsiveContainer, LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -631,6 +648,30 @@ function useInventory(brand) {
   return { items, save, loading };
 }
 
+function isOfflineError(error) {
+  const code = error && error.code;
+  if (code === "unavailable" || code === "deadline-exceeded") return true;
+  return typeof navigator !== "undefined" && navigator.onLine === false;
+}
+
+// Re-reads inventory/shared inside a transaction and writes back only the
+// items this edit changed. A concurrent update from another division stays
+// on the document. Offline, Firestore cannot run the transaction, so the
+// write falls back to the previous whole-document save and still queues.
+async function commitSharedPatch(before, after) {
+  const ref = doc(db, "inventory", "shared");
+  const online = typeof navigator === "undefined" || navigator.onLine !== false;
+  if (!online) {
+    await setDoc(ref, { items: sanitize(after) });
+    return;
+  }
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    const serverItems = snap.exists() ? snap.data().items || [] : [];
+    tx.set(ref, { items: sanitize(patchSharedItems(serverItems, before, after)) });
+  });
+}
+
 function useSharedInventory() {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -653,16 +694,52 @@ function useSharedInventory() {
   }, []);
 
   const save = async (next, opts) => {
+    const before = items;
     setItems(next);
     if (opts && opts.persist === false) return;
     try {
-      await setDoc(doc(db, "inventory", "shared"), { items: sanitize(next) });
+      await commitSharedPatch(before, next);
     } catch (e) {
+      if (isOfflineError(e)) {
+        try {
+          await setDoc(doc(db, "inventory", "shared"), { items: sanitize(next) });
+          return;
+        } catch (fallbackError) {
+          console.error("Failed to save shared inventory", fallbackError);
+          return;
+        }
+      }
       console.error("Failed to save shared inventory", e);
     }
   };
 
   return { items, save, loading };
+}
+
+function useBrandDoc(collectionName, brand, field) {
+  const [rows, setRows] = useState([]);
+
+  useEffect(() => {
+    const ref = doc(db, collectionName, brand);
+    const unsub = onSnapshot(ref, (snap) => {
+      setRows(snap.exists() ? snap.data()[field] || [] : []);
+    }, (err) => {
+      console.error(`Firestore read failed (${collectionName}/${brand})`, err);
+    });
+    return () => unsub();
+  }, [collectionName, brand, field]);
+
+  const save = async (next, opts) => {
+    setRows(next);
+    if (opts && opts.persist === false) return;
+    try {
+      await setDoc(doc(db, collectionName, brand), { [field]: sanitize(next) });
+    } catch (e) {
+      console.error(`Failed to save ${collectionName}`, e);
+    }
+  };
+
+  return { rows, save };
 }
 
 function useProduction(brand) {
@@ -1644,8 +1721,17 @@ function BulkImportForm({ accent, name, onImport, onClose }) {
   );
 }
 
-function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods, batches, canViewCosting, editingBatch, onSubmit, onClose }) {
+function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods, batches, recipes, canViewCosting, editingBatch, onSubmit, onClose }) {
+  const matchedProduct = (finishedGoods || []).find((product) => (
+    editingBatch?.productId
+      ? product.id === editingBatch.productId
+      : normName(product.name) === normName(editingBatch?.productName)
+  ));
+  const [productId, setProductId] = useState(matchedProduct?.id || editingBatch?.productId || "");
   const [productName, setProductName] = useState(editingBatch?.productName || "");
+  const [creatingProduct, setCreatingProduct] = useState(false);
+  const [draftProductId, setDraftProductId] = useState("");
+  const [newUnit, setNewUnit] = useState(editingBatch?.outputUnit || "kg");
   const [batchNumber, setBatchNumber] = useState(editingBatch?.batchNumber || "");
   const [date, setDate] = useState(editingBatch?.date || todayStr());
   const [machineNumber, setMachineNumber] = useState(editingBatch?.machineNumber || "");
@@ -1666,10 +1752,15 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
       : [{ id: uid(), itemId: "", qty: "" }]
   );
   const [copiedFrom, setCopiedFrom] = useState(null);
+  const [processNotes, setProcessNotes] = useState(editingBatch?.processNotes || "");
+  const [recipeId, setRecipeId] = useState(editingBatch?.recipeId || "");
+  const [recipeVersion, setRecipeVersion] = useState(editingBatch?.recipeVersion || null);
+  const [activeRecipe, setActiveRecipe] = useState(null);
+  const [rowsTouched, setRowsTouched] = useState(!!editingBatch);
 
-  const addRow = () => setRows([...rows, { id: uid(), itemId: "", qty: "" }]);
-  const removeRow = (id) => setRows(rows.filter((r) => r.id !== id));
-  const updateRow = (id, patch) => setRows(rows.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  const addRow = () => { setRowsTouched(true); setRows([...rows, { id: uid(), itemId: "", qty: "" }]); };
+  const removeRow = (id) => { setRowsTouched(true); setRows(rows.filter((r) => r.id !== id)); };
+  const updateRow = (id, patch) => { setRowsTouched(true); setRows(rows.map((r) => (r.id === id ? { ...r, ...patch } : r))); };
 
   // Sum of raw material quantities entered so far — the production output
   // for a blend is normally the total of what went in.
@@ -1682,25 +1773,33 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
   const outputQtyChanged = (v) => {
     setOutputQty(v);
     setOutputTouched(v.trim() !== "");
+    if (activeRecipe && !rowsTouched) {
+      const scaled = scaleRecipe(activeRecipe, Number(v));
+      if (scaled.ok) setRows(scaled.lines.map((line) => ({ id: uid(), itemId: line.itemId, qty: String(line.qty) })));
+    }
+  };
+
+  const productRecipes = recipeChoices(recipes, creatingProduct ? "" : productId, creatingProduct ? "" : productName);
+
+  const startFromRecipe = (recipe) => {
+    const qty = Number(outputQty) > 0 ? Number(outputQty) : recipe.standardBatchQty;
+    const scaled = fillBatchFromRecipe(recipe, qty);
+    if (!scaled.ok) return;
+    setActiveRecipe(recipe);
+    setRecipeId(recipe.id);
+    setRecipeVersion(recipe.version || 1);
+    setMachineNumber(recipe.machine || "");
+    setOutputUnit(recipe.standardBatchUnit || "kg");
+    setOutputQty(String(scaled.outputQty));
+    setOutputTouched(true);
+    setRows(scaled.lines.map((line) => ({ id: uid(), itemId: line.itemId, qty: String(line.qty) })));
+    setRowsTouched(false);
+    setProcessNotes(recipe.processNotes || "");
+    setCopiedFrom(null);
   };
 
   const selectedContainer = containers.find((c) => c.id === containerId);
   const unitsNeeded = selectedContainer && outputQty ? Math.ceil(Number(outputQty) / selectedContainer.capacityKg) : 0;
-
-  // Suggests existing product names (finished goods + past batches) so
-  // retyping doesn't introduce spacing/casing variants of the same product.
-  const productNameOptions = useMemo(() => {
-    const seen = new Map();
-    (finishedGoods || []).forEach((i) => {
-      const k = normName(i.name);
-      if (!seen.has(k)) seen.set(k, i.name);
-    });
-    (batches || []).forEach((b) => {
-      const k = normName(b.productName);
-      if (!seen.has(k)) seen.set(k, b.productName);
-    });
-    return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
-  }, [finishedGoods, batches]);
 
   // The most recent past batch of the exact same product (by normalized
   // name), regardless of what was produced in between — used to offer a
@@ -1731,11 +1830,18 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
         ? lastMatchingBatch.materials.map((m) => ({ id: uid(), itemId: m.itemId, qty: String(m.qty) }))
         : [{ id: uid(), itemId: "", qty: "" }]
     );
+    setRowsTouched(true);
+    setActiveRecipe(null);
+    setRecipeId("");
+    setRecipeVersion(null);
     setCopiedFrom(lastMatchingBatch);
   };
 
   const submit = () => {
-    if (!productName.trim() || !batchNumber.trim() || !outputQty) return;
+    const resolvedName = productName.trim().replace(/\s+/g, " ");
+    const resolvedId = creatingProduct ? (draftProductId || productId) : productId;
+    if ((!resolvedId && !editingBatch) || !resolvedName || !batchNumber.trim() || !outputQty) return;
+    if (!creatingProduct && !resolvedId && !editingBatch) return;
     const materials = rows
       .filter((r) => r.itemId && r.qty)
       .map((r) => {
@@ -1745,21 +1851,34 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
       .filter(Boolean);
     if (materials.length === 0) return;
 
-    onSubmit({
+    const payload = {
+      ...(editingBatch || {}),
       id: editingBatch ? editingBatch.id : uid(),
-      productName: productName.trim().replace(/\s+/g, " "),
+      productName: resolvedName,
       batchNumber: batchNumber.trim(),
       date,
       machineNumber: machineNumber.trim(),
       outputQty: Number(outputQty),
-      outputUnit,
+      outputUnit: creatingProduct ? (newUnit || outputUnit) : outputUnit,
       materials,
       containerId: containerId || null,
       overheadMode,
       overheadValue: Number(overheadValue) || 0,
       by: editingBatch ? editingBatch.by : name,
       createdAt: editingBatch ? editingBatch.createdAt : new Date().toISOString(),
-    });
+    };
+    if (resolvedId) payload.productId = resolvedId;
+    else delete payload.productId;
+    if (recipeId) {
+      payload.recipeId = recipeId;
+      payload.recipeVersion = recipeVersion || 1;
+    } else {
+      delete payload.recipeId;
+      delete payload.recipeVersion;
+    }
+    if (processNotes.trim()) payload.processNotes = processNotes.trim();
+    else delete payload.processNotes;
+    onSubmit(payload);
     onClose();
   };
 
@@ -1772,17 +1891,61 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
 
       <div className="grid grid-cols-2 gap-2">
         <div className="col-span-2">
-          <input
-            placeholder="Product name"
-            value={productName}
-            onChange={(e) => { setProductName(e.target.value); setCopiedFrom(null); }}
-            list="production-product-names"
-            className={inputCls}
+          <FinishedGoodPicker
+            accent={accent}
+            products={finishedGoods}
+            productId={creatingProduct ? "" : productId}
+            productName={productName}
+            onChange={(pick) => {
+              setCopiedFrom(null);
+              const id = pick.creating ? (draftProductId || uid()) : (pick.productId || "");
+              if (id !== productId) {
+                setActiveRecipe(null);
+                setRecipeId("");
+                setRecipeVersion(null);
+              }
+              if (pick.creating) {
+                if (!draftProductId) setDraftProductId(id);
+                setCreatingProduct(true);
+                setProductId(id);
+                setProductName(pick.productName || "");
+                setNewUnit(pick.unit || "kg");
+                setOutputUnit(pick.unit || "kg");
+              } else if (pick.productId) {
+                setCreatingProduct(false);
+                setProductId(pick.productId);
+                setProductName(pick.productName || "");
+                if (pick.unit) setOutputUnit(pick.unit);
+              } else {
+                setCreatingProduct(false);
+                setProductId("");
+                setProductName(pick.productName || "");
+              }
+            }}
           />
-          <datalist id="production-product-names">
-            {productNameOptions.map((n) => <option key={n} value={n} />)}
-          </datalist>
-          {lastMatchingBatch && !copiedFrom && (
+          {!productId && productName.trim() && !creatingProduct && (
+            <p className="text-[10px] text-zinc-400 mt-1">Pick a product from the list, or choose Create new product.</p>
+          )}
+          {productRecipes.length > 0 && !editingBatch && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {productRecipes.map((recipe) => (
+                <button
+                  key={recipe.id}
+                  onClick={() => startFromRecipe(recipe)}
+                  className="text-[11px] px-2 py-1 rounded-full"
+                  style={{ color: accent, border: `1px solid ${accent}55` }}
+                >
+                  Start from recipe {recipe.code || recipe.name} · v{recipe.version || 1}
+                </button>
+              ))}
+            </div>
+          )}
+          {activeRecipe && (
+            <div className="mt-1.5 text-[11px] text-zinc-500">
+              Filled from {activeRecipe.code || activeRecipe.name} v{activeRecipe.version || 1}. Materials can still be edited.
+            </div>
+          )}
+          {lastMatchingBatch && !copiedFrom && !activeRecipe && (
             <button
               onClick={copyLastBatch}
               className="mt-1.5 flex items-center gap-1.5 text-[11px]"
@@ -1908,6 +2071,17 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
         <button onClick={addRow} className="mt-2 text-xs flex items-center gap-1" style={{ color: accent }}>
           <Plus size={12} /> Add material
         </button>
+      </div>
+
+      <div className="mt-3">
+        <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-1.5">Process notes</div>
+        <textarea
+          value={processNotes}
+          onChange={(e) => setProcessNotes(e.target.value)}
+          placeholder="What happened on this batch"
+          rows={2}
+          className={inputCls}
+        />
       </div>
 
       <button onClick={submit} className="mt-4 w-full rounded-lg py-2 text-sm font-semibold" style={{ background: accent, color: "#ffffff" }}>
@@ -2127,7 +2301,7 @@ function CostCalculator({ accent, rawMaterials, containers }) {
   );
 }
 
-function ProductionCard({ batch, accent, isBoss, canViewCosting, canEditProduction, onDelete, onUpdateCosting, onEdit }) {
+function ProductionCard({ batch, accent, isBoss, canViewCosting, canEditProduction, tests, recipes, onDelete, onUpdateCosting, onEdit }) {
   const [open, setOpen] = useState(false);
   const [editingCosting, setEditingCosting] = useState(false);
   const [priceEdits, setPriceEdits] = useState({});
@@ -2262,6 +2436,8 @@ function ProductionCard({ batch, accent, isBoss, canViewCosting, canEditProducti
             </div>
           )}
 
+          <BatchQcSummary batch={batch} tests={tests || []} recipes={recipes || []} />
+
           <div className="text-[10px] text-zinc-400 flex items-center gap-1 mt-3">
             <User size={9} /> Logged by {batch.by} · {fmtDate(batch.createdAt)}
             {batch.editedBy && ` · edited by ${batch.editedBy} · ${fmtDate(batch.editedAt)}`}
@@ -2287,6 +2463,10 @@ function ProductionCard({ batch, accent, isBoss, canViewCosting, canEditProducti
 function SalesForm({ accent, name, finishedGoods, batches, editingSale, onSubmit, onClose }) {
   const [customerName, setCustomerName] = useState(editingSale?.customerName || "");
   const [productId, setProductId] = useState(editingSale?.productId || "");
+  const [productName, setProductName] = useState(editingSale?.productName || "");
+  const [creatingProduct, setCreatingProduct] = useState(false);
+  const [draftProductId, setDraftProductId] = useState("");
+  const [newUnit, setNewUnit] = useState(editingSale?.unit || "kg");
   const [qty, setQty] = useState(editingSale ? String(editingSale.qty) : "");
   const [pricePerUnit, setPricePerUnit] = useState(editingSale ? String(editingSale.pricePerUnit) : "");
   const [batchNumber, setBatchNumber] = useState(editingSale?.batchNumber || "");
@@ -2308,23 +2488,26 @@ function SalesForm({ accent, name, finishedGoods, batches, editingSale, onSubmit
   }, [batches, selectedProduct]);
 
   const submit = () => {
-    const product = finishedGoods.find((p) => p.id === productId);
-    if (!customerName.trim() || !product || !qty || !pricePerUnit) return;
+    const product = creatingProduct ? null : finishedGoods.find((p) => p.id === productId);
+    const resolvedName = (creatingProduct ? productName : (product && product.name) || "").trim();
+    const resolvedId = creatingProduct ? (draftProductId || productId) : productId;
+    if (!customerName.trim() || !resolvedName || !resolvedId || !qty || !pricePerUnit) return;
     const q = Number(qty);
     const price = Number(pricePerUnit);
     onSubmit({
       id: editingSale ? editingSale.id : uid(),
       customerName: customerName.trim(),
-      productId: product.id,
-      productName: product.name,
+      productId: resolvedId,
+      productName: resolvedName,
       qty: q,
-      unit: product.unit,
+      unit: creatingProduct ? newUnit : product.unit,
       pricePerUnit: price,
       totalAmount: q * price,
       batchNumber: batchNumber.trim() || null,
       date,
       by: editingSale ? editingSale.by : name,
       createdAt: editingSale ? editingSale.createdAt : new Date().toISOString(),
+      ...(creatingProduct ? { createProduct: true } : {}),
     });
     onClose();
   };
@@ -2338,16 +2521,31 @@ function SalesForm({ accent, name, finishedGoods, batches, editingSale, onSubmit
       <div className="grid grid-cols-2 gap-2">
         <div className="col-span-2"><input placeholder="Customer name" value={customerName} onChange={(e) => setCustomerName(e.target.value)} className={inputCls} /></div>
         <div className="col-span-2">
-          <select value={productId} onChange={(e) => setProductId(e.target.value)} className={inputCls}>
-            <option value="">Select product…</option>
-            {finishedGoods.map((p) => (
-              <option key={p.id} value={p.id}>{p.name} ({fmtQty(p.qty)}{p.unit} available)</option>
-            ))}
-          </select>
+          <FinishedGoodPicker
+            accent={accent}
+            products={finishedGoods}
+            productId={creatingProduct ? "" : productId}
+            productName={productName}
+            onChange={(pick) => {
+              if (pick.creating) {
+                const id = draftProductId || uid();
+                if (!draftProductId) setDraftProductId(id);
+                setCreatingProduct(true);
+                setProductId(id);
+                setProductName(pick.productName || "");
+                setNewUnit(pick.unit || "kg");
+              } else if (pick.productId) {
+                setCreatingProduct(false);
+                setProductId(pick.productId);
+                setProductName(pick.productName || "");
+              } else {
+                setCreatingProduct(false);
+                setProductId("");
+                setProductName(pick.productName || "");
+              }
+            }}
+          />
         </div>
-        {finishedGoods.length === 0 && (
-          <p className="col-span-2 text-xs text-zinc-500">No finished goods yet — log a production batch first.</p>
-        )}
         <input placeholder="Qty sold" type="number" value={qty} onChange={(e) => setQty(e.target.value)} className={inputCls} />
         <input placeholder="Price per unit (₹)" type="number" value={pricePerUnit} onChange={(e) => setPricePerUnit(e.target.value)} className={inputCls} />
         <div className="col-span-2">
@@ -2368,6 +2566,10 @@ function SalesForm({ accent, name, finishedGoods, batches, editingSale, onSubmit
 function SampleIssueForm({ accent, name, finishedGoods, batches, editingSale, onSubmit, onClose }) {
   const [recipient, setRecipient] = useState(editingSale?.customerName || "");
   const [productId, setProductId] = useState(editingSale?.productId || "");
+  const [productName, setProductName] = useState(editingSale?.productName || "");
+  const [creatingProduct, setCreatingProduct] = useState(false);
+  const [draftProductId, setDraftProductId] = useState("");
+  const [newUnit, setNewUnit] = useState(editingSale?.unit || "kg");
   const [qty, setQty] = useState(editingSale ? String(editingSale.qty) : "");
   const [batchNumber, setBatchNumber] = useState(editingSale?.batchNumber || "");
   const [date, setDate] = useState(editingSale?.date || todayStr());
@@ -2385,23 +2587,26 @@ function SampleIssueForm({ accent, name, finishedGoods, batches, editingSale, on
   }, [batches, selectedProduct]);
 
   const submit = () => {
-    const product = finishedGoods.find((p) => p.id === productId);
-    if (!recipient.trim() || !product || !qty) return;
+    const product = creatingProduct ? null : finishedGoods.find((p) => p.id === productId);
+    const resolvedName = (creatingProduct ? productName : (product && product.name) || "").trim();
+    const resolvedId = creatingProduct ? (draftProductId || productId) : productId;
+    if (!recipient.trim() || !resolvedName || !resolvedId || !qty) return;
     const q = Number(qty);
     onSubmit({
       id: editingSale ? editingSale.id : uid(),
       type: "sample",
       customerName: recipient.trim(),
-      productId: product.id,
-      productName: product.name,
+      productId: resolvedId,
+      productName: resolvedName,
       qty: q,
-      unit: product.unit,
+      unit: creatingProduct ? newUnit : product.unit,
       pricePerUnit: 0,
       totalAmount: 0,
       batchNumber: batchNumber.trim() || null,
       date,
       by: editingSale ? editingSale.by : name,
       createdAt: editingSale ? editingSale.createdAt : new Date().toISOString(),
+      ...(creatingProduct ? { createProduct: true } : {}),
     });
     onClose();
   };
@@ -2415,16 +2620,31 @@ function SampleIssueForm({ accent, name, finishedGoods, batches, editingSale, on
       <div className="grid grid-cols-2 gap-2">
         <div className="col-span-2"><input placeholder="Given to (customer / purpose)" value={recipient} onChange={(e) => setRecipient(e.target.value)} className={inputCls} /></div>
         <div className="col-span-2">
-          <select value={productId} onChange={(e) => setProductId(e.target.value)} className={inputCls}>
-            <option value="">Select product…</option>
-            {finishedGoods.map((p) => (
-              <option key={p.id} value={p.id}>{p.name} ({fmtQty(p.qty)}{p.unit} available)</option>
-            ))}
-          </select>
+          <FinishedGoodPicker
+            accent={accent}
+            products={finishedGoods}
+            productId={creatingProduct ? "" : productId}
+            productName={productName}
+            onChange={(pick) => {
+              if (pick.creating) {
+                const id = draftProductId || uid();
+                if (!draftProductId) setDraftProductId(id);
+                setCreatingProduct(true);
+                setProductId(id);
+                setProductName(pick.productName || "");
+                setNewUnit(pick.unit || "kg");
+              } else if (pick.productId) {
+                setCreatingProduct(false);
+                setProductId(pick.productId);
+                setProductName(pick.productName || "");
+              } else {
+                setCreatingProduct(false);
+                setProductId("");
+                setProductName(pick.productName || "");
+              }
+            }}
+          />
         </div>
-        {finishedGoods.length === 0 && (
-          <p className="col-span-2 text-xs text-zinc-500">No finished goods yet — log a production batch first.</p>
-        )}
         <div className="col-span-2"><input placeholder="Sample qty (e.g. 0.5 for 500g, if unit is kg)" type="number" value={qty} onChange={(e) => setQty(e.target.value)} className={inputCls} /></div>
         <div className="col-span-2">
           <input placeholder="Batch number issued (optional)" list="sample-issue-batch-numbers" value={batchNumber} onChange={(e) => setBatchNumber(e.target.value)} className={inputCls} />
@@ -2701,9 +2921,11 @@ function parseSpecValue(raw) {
   return { value: isNumeric ? num : trimmed, isNumeric, isEmpty: false };
 }
 
-function LabForm({ accent, name, editingTest, onSubmit, onClose, hideClose }) {
+function LabForm({ accent, name, editingTest, batches, recipes, finishedGoods, onSubmit, onClose, hideClose }) {
   const [testingNumber, setTestingNumber] = useState(editingTest?.testingNumber || "");
   const [batchNumber, setBatchNumber] = useState(editingTest?.batchNumber || "");
+  const [batchId, setBatchId] = useState(editingTest?.batchId || "");
+  const [productId, setProductId] = useState(editingTest?.productId || "");
   const [productName, setProductName] = useState(editingTest?.productName || "");
   const [date, setDate] = useState(editingTest?.date || todayStr());
   const [params, setParams] = useState(
@@ -2773,6 +2995,8 @@ function LabForm({ accent, name, editingTest, onSubmit, onClose, hideClose }) {
       id: editingTest ? editingTest.id : uid(),
       testingNumber: testingNumber.trim(),
       batchNumber: batchNumber.trim(),
+      ...(batchId ? { batchId } : {}),
+      ...(linkedProductId ? { productId: linkedProductId } : {}),
       productName: productName.trim(),
       date,
       parameters: finalParams,
@@ -2783,6 +3007,30 @@ function LabForm({ accent, name, editingTest, onSubmit, onClose, hideClose }) {
     onClose();
   };
 
+  const matchedProduct = (finishedGoods || []).find((item) => productId ? item.id === productId : normName(item.name) === normName(productName));
+  const linkedProductId = productId || matchedProduct?.id || "";
+  const recentLabBatches = recentBatchesForProduct(batches, linkedProductId, productName);
+  const recipeForLab = recipeChoices(recipes, linkedProductId, productName)
+    .slice()
+    .sort((a, b) => (b.version || 1) - (a.version || 1))[0] || null;
+  const liveFlags = recipeForLab
+    ? flagQcAgainstRecipe({ parameters: params.map((p) => ({ name: p.name, result: p.result })) }, recipeForLab)
+    : [];
+
+  const fillFromRecipe = () => {
+    if (!recipeForLab) return;
+    setParams((recipeForLab.qcSpecs || []).map((spec) => ({
+      id: uid(),
+      name: spec.name || "",
+      testMethod: spec.method || "",
+      result: "",
+      unit: spec.unit || "",
+      specMin: spec.specMin != null ? String(spec.specMin) : "",
+      specMax: spec.specMax != null ? String(spec.specMax) : "",
+      override: "auto",
+    })));
+  };
+
   return (
     <div className="rounded-xl p-4 mb-3" style={{ background: "#F3F5F4", border: "1px solid #00000012" }}>
       <div className="flex justify-between items-center mb-3">
@@ -2791,13 +3039,61 @@ function LabForm({ accent, name, editingTest, onSubmit, onClose, hideClose }) {
       </div>
       <div className="grid grid-cols-2 gap-2">
         <input placeholder="Testing number" value={testingNumber} onChange={(e) => setTestingNumber(e.target.value)} className={inputCls} />
-        <input placeholder="Batch number (optional)" value={batchNumber} onChange={(e) => setBatchNumber(e.target.value)} className={inputCls} />
-        <div className="col-span-2"><input placeholder="Product / sample name" value={productName} onChange={(e) => setProductName(e.target.value)} className={inputCls} /></div>
+        <div className="col-span-2">
+          <input
+            placeholder="Product / sample name"
+            value={productName}
+            onChange={(e) => {
+              const value = e.target.value;
+              setProductName(value);
+              const match = (finishedGoods || []).find((item) => normName(item.name) === normName(value));
+              setProductId(match ? match.id : "");
+              setBatchId("");
+            }}
+            list="lab-product-names"
+            className={inputCls}
+          />
+          <datalist id="lab-product-names">
+            {(finishedGoods || []).filter((item) => !item.merged).map((item) => <option key={item.id} value={item.name} />)}
+          </datalist>
+        </div>
+        <div className="col-span-2">
+          <select
+            value={batchId}
+            onChange={(e) => {
+              const next = (recentLabBatches || []).find((batch) => batch.id === e.target.value);
+              setBatchId(e.target.value);
+              if (next) {
+                setBatchNumber(next.batchNumber || "");
+                if (!productId && next.productId) setProductId(next.productId);
+                if (next.productName) setProductName(next.productName);
+              }
+            }}
+            className={inputCls}
+          >
+            <option value="">{productName.trim() ? "Link a recent batch…" : "Enter a product to see its batches"}</option>
+            {(recentLabBatches || []).map((batch) => (
+              <option key={batch.id} value={batch.id}>
+                Batch {batch.batchNumber} · {batch.date} · {fmtQty(batch.outputQty)}{batch.outputUnit}
+              </option>
+            ))}
+          </select>
+          {!batchId && (
+            <input placeholder="Batch number, if it is not in the list" value={batchNumber} onChange={(e) => setBatchNumber(e.target.value)} className={inputCls + " mt-1.5"} />
+          )}
+        </div>
         <div className="col-span-2"><input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} /></div>
       </div>
 
       <div className="mt-3">
-        <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-1.5">Test parameters</div>
+        <div className="flex items-center justify-between mb-1.5">
+          <div className="text-[10px] uppercase tracking-wide text-zinc-400">Test parameters</div>
+          {recipeForLab && (
+            <button onClick={fillFromRecipe} className="text-[11px]" style={{ color: accent }}>
+              Fill spec from {recipeForLab.code || recipeForLab.name} v{recipeForLab.version || 1}
+            </button>
+          )}
+        </div>
         <p className="text-[10px] text-zinc-400 mb-1.5">Spec min/max are optional and can be numbers or text (e.g. an expected Appearance) — leave both blank to just log a result, with no pass/fail forced on it.</p>
         <div className="space-y-2">
           {params.map((p) => (
@@ -2840,6 +3136,9 @@ function LabForm({ accent, name, editingTest, onSubmit, onClose, hideClose }) {
                 ))}
                 {p.override !== "auto" && (
                   <span className="text-[10px] text-zinc-400">— overrides the spec comparison</span>
+                )}
+                {liveFlags[params.indexOf(p)]?.recipeOutOfSpec === true && (
+                  <span className="text-[10px] font-semibold" style={{ color: "#D1453B" }}>Out of recipe spec</span>
                 )}
               </div>
             </div>
@@ -3996,6 +4295,8 @@ function AuthenticatedApp() {
   const [editingSample, setEditingSample] = useState(null);
   const [labSubTab, setLabSubTab] = useState("tests");
   const [showOrderForm, setShowOrderForm] = useState(false);
+  const [showMerge, setShowMerge] = useState(false);
+  const [costView, setCostView] = useState("dashboard");
   const [filter, setFilter] = useState("All");
   const { items, save, loading } = useInventory(brand);
   const { items: sharedItems, save: saveShared, loading: sharedLoading } = useSharedInventory();
@@ -4029,11 +4330,31 @@ function AuthenticatedApp() {
   const urbnfettchLab = useLab("urbnfettch");
   const homecareLab = useLab("homecare");
   const textilesLab = useLab("textiles");
+  const urbnfettchRecipes = useBrandDoc("recipes", "urbnfettch", "recipes");
+  const homecareRecipes = useBrandDoc("recipes", "homecare", "recipes");
+  const textilesRecipes = useBrandDoc("recipes", "textiles", "recipes");
+  const urbnfettchSuppliers = useBrandDoc("suppliers", "urbnfettch", "suppliers");
+  const homecareSuppliers = useBrandDoc("suppliers", "homecare", "suppliers");
+  const textilesSuppliers = useBrandDoc("suppliers", "textiles", "suppliers");
+  const urbnfettchPurchases = useBrandDoc("purchases", "urbnfettch", "purchases");
+  const homecarePurchases = useBrandDoc("purchases", "homecare", "purchases");
+  const textilesPurchases = useBrandDoc("purchases", "textiles", "purchases");
+  const mastersByBrand = {
+    urbnfettch: { recipes: urbnfettchRecipes, suppliers: urbnfettchSuppliers, purchases: urbnfettchPurchases },
+    homecare: { recipes: homecareRecipes, suppliers: homecareSuppliers, purchases: homecarePurchases },
+    textiles: { recipes: textilesRecipes, suppliers: textilesSuppliers, purchases: textilesPurchases },
+  };
+  const recipes = mastersByBrand[brand].recipes.rows;
+  const saveRecipes = mastersByBrand[brand].recipes.save;
+  const suppliers = mastersByBrand[brand].suppliers.rows;
+  const saveSuppliers = mastersByBrand[brand].suppliers.save;
+  const purchases = mastersByBrand[brand].purchases.rows;
+  const savePurchases = mastersByBrand[brand].purchases.save;
   const allBrandsData = useMemo(
     () => [
-      { key: "urbnfettch", meta: BRANDS.urbnfettch, items: urbnfettchInv.items, batches: urbnfettchProd.batches, sales: urbnfettchSales.sales },
-      { key: "homecare", meta: BRANDS.homecare, items: homecareInv.items, batches: homecareProd.batches, sales: homecareSales.sales },
-      { key: "textiles", meta: BRANDS.textiles, items: textilesInv.items, batches: textilesProd.batches, sales: textilesSales.sales },
+      { key: "urbnfettch", meta: BRANDS.urbnfettch, items: urbnfettchInv.items.filter((item) => !item.merged), batches: urbnfettchProd.batches, sales: urbnfettchSales.sales },
+      { key: "homecare", meta: BRANDS.homecare, items: homecareInv.items.filter((item) => !item.merged), batches: homecareProd.batches, sales: homecareSales.sales },
+      { key: "textiles", meta: BRANDS.textiles, items: textilesInv.items.filter((item) => !item.merged), batches: textilesProd.batches, sales: textilesSales.sales },
     ],
     [
       urbnfettchInv.items, homecareInv.items, textilesInv.items,
@@ -4062,6 +4383,8 @@ function AuthenticatedApp() {
     items: { label: "Items", icon: Package },
     orders: { label: "Orders", icon: ClipboardList },
     production: { label: "Production", icon: Factory },
+    recipes: { label: "Recipes", icon: BookOpen },
+    purchases: { label: "Purchases", icon: Receipt },
     costing: { label: "Costing", icon: Calculator },
     sales: { label: "Sales", icon: ShoppingCart },
     lab: { label: canSeeLabTab ? "Lab" : "Samples", icon: canSeeLabTab ? FlaskConical : Inbox },
@@ -4074,7 +4397,7 @@ function AuthenticatedApp() {
     ? [{ key: "orders", label: "Orders", icon: ClipboardList, tabs: ["orders"] }]
     : [
         ...(isBoss ? [{ key: "dashboard", label: "Dashboard", icon: LayoutDashboard, tabs: ["dashboard", "overview", "stocklist"] }] : []),
-        { key: "operations", label: "Operations", icon: Layers, tabs: ["orders", "items", "production", ...(canViewCosting ? ["costing"] : [])] },
+        { key: "operations", label: "Operations", icon: Layers, tabs: ["orders", "items", "production", "recipes", ...(canEnterPrice ? ["purchases"] : []), ...(canViewCosting ? ["costing"] : [])] },
         { key: "sales", label: "Sales", icon: ShoppingCart, tabs: ["sales"] },
         ...(canSeeLabTab || samplesOnly ? [{ key: "lab", label: TAB_META.lab.label, icon: TAB_META.lab.icon, tabs: ["lab"] }] : []),
         { key: "records", label: "Records", icon: HistoryIcon, tabs: isBoss ? ["history", "logins"] : ["history"] },
@@ -4096,7 +4419,8 @@ function AuthenticatedApp() {
     record(user.name, user.role);
   };
 
-  const combined = [...items, ...sharedItems];
+  const combined = [...items, ...sharedItems].filter((item) => !item.merged);
+  const liveShared = sharedItems.filter((item) => !item.merged);
 
   // Sold-out finished goods shouldn't show up anywhere in Items once they
   // hit 0 — they're just sold, not something needing action like a raw
@@ -4169,6 +4493,31 @@ function AuthenticatedApp() {
 
       const nextTests = d.lab.tests.map((t) => (normName(t.productName) === oldKey ? { ...t, productName: newName } : t));
       if (nextTests.some((t, i) => t !== d.lab.tests[i])) d.lab.save(nextTests);
+
+      const masters = mastersByBrand[bKey];
+      const nextRecipes = masters.recipes.rows.map((recipe) => {
+        let next = recipe;
+        if (recipe.productId === item.id || normName(recipe.productName) === oldKey) next = { ...next, productName: newName };
+        if ((next.ingredients || []).some(matchesMaterial)) {
+          next = { ...next, ingredients: next.ingredients.map((row) => (matchesMaterial(row) ? { ...row, itemName: newName } : row)) };
+        }
+        return next;
+      });
+      if (nextRecipes.some((recipe, i) => recipe !== masters.recipes.rows[i])) masters.recipes.save(nextRecipes);
+
+      const nextPurchases = masters.purchases.rows.map((purchase) => {
+        if (!(purchase.lines || []).some(matchesMaterial)) return purchase;
+        return { ...purchase, lines: purchase.lines.map((line) => (matchesMaterial(line) ? { ...line, itemName: newName } : line)) };
+      });
+      if (nextPurchases.some((purchase, i) => purchase !== masters.purchases.rows[i])) masters.purchases.save(nextPurchases);
+
+      const nextSuppliers = masters.suppliers.rows.map((supplier) => {
+        const ids = supplier.materialIds || [];
+        const names = supplier.materialNames || [];
+        if (!ids.includes(item.id) && !names.some((label) => normName(label) === oldKey)) return supplier;
+        return { ...supplier, materialNames: ids.map((id, index) => (id === item.id || normName(names[index]) === oldKey ? newName : names[index] || "")) };
+      });
+      if (nextSuppliers.some((supplier, i) => supplier !== masters.suppliers.rows[i])) masters.suppliers.save(nextSuppliers);
     });
   };
 
@@ -4210,38 +4559,56 @@ function AuthenticatedApp() {
   };
   const bulkAddItems = (newItems) => save([...newItems, ...items]);
 
-  // One Firestore writeBatch so a stock movement and its batch or sale
-  // record land together. Unchanged division or shared arrays are left
-  // unwritten. inventory/shared is still a whole-document replace when it
-  // does change.
+  // Division inventory, the batch or sale, and a purchase land in one write.
+  // Shared stock is re-read in a transaction and only the changed items are
+  // written back. Offline, that transaction cannot run, so the same documents
+  // queue as a normal batch and shared is saved whole, as before.
   const commitDocs = async (parts) => {
-    const wb = writeBatch(db);
-    let ops = 0;
-    if (parts.items && listChanged(items, parts.items)) {
-      save(parts.items, { persist: false });
-      wb.set(doc(db, "inventory", brand), { items: sanitize(parts.items) });
-      ops++;
-    }
-    if (parts.sharedItems && listChanged(sharedItems, parts.sharedItems)) {
-      saveShared(parts.sharedItems, { persist: false });
-      wb.set(doc(db, "inventory", "shared"), { items: sanitize(parts.sharedItems) });
-      ops++;
-    }
-    if (parts.batches) {
-      saveBatches(parts.batches, { persist: false });
-      wb.set(doc(db, "production", brand), { batches: sanitize(parts.batches) });
-      ops++;
-    }
-    if (parts.sales) {
-      saveSales(parts.sales, { persist: false });
-      wb.set(doc(db, "sales", brand), { sales: sanitize(parts.sales) });
-      ops++;
-    }
-    if (!ops) return;
-    try {
+    const itemsChanged = !!(parts.items && listChanged(items, parts.items));
+    const sharedChanged = !!(parts.sharedItems && listChanged(sharedItems, parts.sharedItems));
+    const hasBatches = !!parts.batches;
+    const hasSales = !!parts.sales;
+    const hasPurchases = !!parts.purchases;
+    if (!itemsChanged && !sharedChanged && !hasBatches && !hasSales && !hasPurchases) return;
+    if (itemsChanged) save(parts.items, { persist: false });
+    if (sharedChanged) saveShared(parts.sharedItems, { persist: false });
+    if (hasBatches) saveBatches(parts.batches, { persist: false });
+    if (hasSales) saveSales(parts.sales, { persist: false });
+    if (hasPurchases) savePurchases(parts.purchases, { persist: false });
+
+    const writeAll = (writer, sharedPayload) => {
+      if (itemsChanged) writer.set(doc(db, "inventory", brand), { items: sanitize(parts.items) });
+      if (sharedChanged) writer.set(doc(db, "inventory", "shared"), { items: sanitize(sharedPayload) });
+      if (hasBatches) writer.set(doc(db, "production", brand), { batches: sanitize(parts.batches) });
+      if (hasSales) writer.set(doc(db, "sales", brand), { sales: sanitize(parts.sales) });
+      if (hasPurchases) writer.set(doc(db, "purchases", brand), { purchases: sanitize(parts.purchases) });
+    };
+
+    const queueWhole = async () => {
+      const wb = writeBatch(db);
+      writeAll(wb, parts.sharedItems);
       await wb.commit();
+    };
+
+    try {
+      if (sharedChanged && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(doc(db, "inventory", "shared"));
+          const serverItems = snap.exists() ? snap.data().items || [] : [];
+          writeAll(tx, patchSharedItems(serverItems, sharedItems, parts.sharedItems));
+        });
+        return;
+      }
+      await queueWhole();
     } catch (e) {
       console.error("Failed to commit Firestore batch", e);
+      if (sharedChanged && isOfflineError(e)) {
+        try {
+          await queueWhole();
+        } catch (fallbackError) {
+          console.error("Failed to queue offline stock write", fallbackError);
+        }
+      }
     }
   };
 
@@ -4318,8 +4685,16 @@ function AuthenticatedApp() {
     return reversed ? `Reversed — ${who}` : (sale.type === "sample" ? `Sample issued to ${sale.customerName}` : `Sold to ${sale.customerName}`);
   };
 
+  const storedSale = (sale, extra) => {
+    const { createProduct, ...rest } = sale;
+    return extra ? { ...rest, ...extra } : rest;
+  };
+
   const sellStock = (sale) => {
-    const moved = applyFinishedGoodDelta(items, sharedItems, {
+    const prepared = sale.createProduct
+      ? ensureFinishedGood(items, sharedItems, { productId: sale.productId, productName: sale.productName, unit: sale.unit })
+      : { items, sharedItems };
+    const moved = applyFinishedGoodDelta(prepared.items, prepared.sharedItems, {
       productId: sale.productId,
       productName: sale.productName,
       delta: -sale.qty,
@@ -4330,7 +4705,7 @@ function AuthenticatedApp() {
     commitDocs({
       items: moved.items,
       sharedItems: moved.sharedItems,
-      sales: [sale, ...sales],
+      sales: [storedSale(sale), ...sales],
     });
   };
 
@@ -4372,7 +4747,10 @@ function AuthenticatedApp() {
       reversal: true,
       refSale: editedSale.id,
     });
-    const applied = applyFinishedGoodDelta(reversed.items, reversed.sharedItems, {
+    const prepared = editedSale.createProduct
+      ? ensureFinishedGood(reversed.items, reversed.sharedItems, { productId: editedSale.productId, productName: editedSale.productName, unit: editedSale.unit })
+      : { items: reversed.items, sharedItems: reversed.sharedItems };
+    const applied = applyFinishedGoodDelta(prepared.items, prepared.sharedItems, {
       productId: editedSale.productId,
       productName: editedSale.productName,
       delta: -editedSale.qty,
@@ -4385,8 +4763,130 @@ function AuthenticatedApp() {
     commitDocs({
       items: collapseEditHistory(applied.items, editTag, noteSuffix),
       sharedItems: collapseEditHistory(applied.sharedItems, editTag, noteSuffix),
-      sales: sales.map((s) => (s.id === editedSale.id ? { ...editedSale, editedBy: session.name, editedAt: new Date().toISOString() } : s)),
+      sales: sales.map((s) => (s.id === editedSale.id ? storedSale(editedSale, { editedBy: session.name, editedAt: new Date().toISOString() }) : s)),
     });
+  };
+
+  const saveRecipe = (recipe) => {
+    const exists = recipes.some((row) => row.id === recipe.id);
+    saveRecipes(exists ? recipes.map((row) => (row.id === recipe.id ? recipe : row)) : [recipe, ...recipes]);
+  };
+
+  const saveSupplier = (supplier) => {
+    const exists = suppliers.some((row) => row.id === supplier.id);
+    saveSuppliers(exists ? suppliers.map((row) => (row.id === supplier.id ? supplier : row)) : [supplier, ...suppliers]);
+  };
+
+  const createFinishedGood = ({ name, unit }) => {
+    const item = {
+      id: uid(),
+      name: name.trim(),
+      category: "Finished good",
+      qty: 0,
+      unit: unit || "kg",
+      threshold: 0,
+      costPerUnit: 0,
+      supplier: { name: "", contact: "", leadTime: null },
+      history: [],
+    };
+    addItem(item);
+    return item;
+  };
+
+  const logPurchase = (purchase) => {
+    const result = applyPurchase(purchase, items, sharedItems, session.name);
+    if (!result.ok) {
+      window.alert("Nothing was posted. Each line needs an item, a quantity and a rate.");
+      return;
+    }
+    commitDocs({
+      items: result.nextItems,
+      sharedItems: result.nextSharedItems,
+      purchases: [purchase, ...purchases],
+    });
+  };
+
+  const applyMerge = async (keepId, duplicateIds) => {
+    if (!isBoss) return;
+    if (!window.confirm("Merge these items? Duplicates stay in the data, marked merged, and drop off the lists.")) return;
+    const prodHooks = { urbnfettch: urbnfettchProd, homecare: homecareProd, textiles: textilesProd };
+    const salesHooks = { urbnfettch: urbnfettchSales, homecare: homecareSales, textiles: textilesSales };
+    const recordsByBrand = {};
+    Object.keys(BRANDS).forEach((key) => {
+      recordsByBrand[key] = {
+        batches: prodHooks[key].batches,
+        sales: salesHooks[key].sales,
+        recipes: mastersByBrand[key].recipes.rows,
+        purchases: mastersByBrand[key].purchases.rows,
+        suppliers: mastersByBrand[key].suppliers.rows,
+      };
+    });
+    const result = applyItemMerge({ keepId, duplicateIds, items, sharedItems, recordsByBrand });
+    if (!result.ok) return;
+
+    const itemsChanged = listChanged(items, result.items);
+    const sharedChanged = listChanged(sharedItems, result.sharedItems);
+    if (itemsChanged) save(result.items, { persist: false });
+    if (sharedChanged) saveShared(result.sharedItems, { persist: false });
+
+    const docWrites = [];
+    Object.keys(BRANDS).forEach((key) => {
+      const prev = recordsByBrand[key];
+      const next = result.recordsByBrand[key];
+      if (listChanged(prev.batches, next.batches)) {
+        prodHooks[key].save(next.batches, { persist: false });
+        if (key === brand) saveBatches(next.batches, { persist: false });
+        docWrites.push(["production", key, { batches: sanitize(next.batches) }]);
+      }
+      if (listChanged(prev.sales, next.sales)) {
+        salesHooks[key].save(next.sales, { persist: false });
+        if (key === brand) saveSales(next.sales, { persist: false });
+        docWrites.push(["sales", key, { sales: sanitize(next.sales) }]);
+      }
+      if (listChanged(prev.recipes, next.recipes)) {
+        mastersByBrand[key].recipes.save(next.recipes, { persist: false });
+        docWrites.push(["recipes", key, { recipes: sanitize(next.recipes) }]);
+      }
+      if (listChanged(prev.purchases, next.purchases)) {
+        mastersByBrand[key].purchases.save(next.purchases, { persist: false });
+        docWrites.push(["purchases", key, { purchases: sanitize(next.purchases) }]);
+      }
+      if (listChanged(prev.suppliers, next.suppliers)) {
+        mastersByBrand[key].suppliers.save(next.suppliers, { persist: false });
+        docWrites.push(["suppliers", key, { suppliers: sanitize(next.suppliers) }]);
+      }
+    });
+
+    const writeAll = (writer, sharedPayload) => {
+      if (itemsChanged) writer.set(doc(db, "inventory", brand), { items: sanitize(result.items) });
+      if (sharedChanged) writer.set(doc(db, "inventory", "shared"), { items: sanitize(sharedPayload) });
+      docWrites.forEach(([collectionName, id, data]) => writer.set(doc(db, collectionName, id), data));
+    };
+    try {
+      if (sharedChanged && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(doc(db, "inventory", "shared"));
+          const serverItems = snap.exists() ? snap.data().items || [] : [];
+          writeAll(tx, patchSharedItems(serverItems, sharedItems, result.sharedItems));
+        });
+      } else {
+        const wb = writeBatch(db);
+        writeAll(wb, result.sharedItems);
+        await wb.commit();
+      }
+      setShowMerge(false);
+    } catch (e) {
+      console.error("Failed to save merge", e);
+      if (!sharedChanged || !isOfflineError(e)) return;
+      try {
+        const wb = writeBatch(db);
+        writeAll(wb, result.sharedItems);
+        await wb.commit();
+        setShowMerge(false);
+      } catch (fallbackError) {
+        console.error("Failed to queue offline merge", fallbackError);
+      }
+    }
   };
 
   const downloadBackup = async () => {
@@ -4407,6 +4907,9 @@ function AuthenticatedApp() {
           orders: (await readDoc("orders", b))?.orders || [],
           labTests: (await readDoc("lab", b))?.tests || [],
           samples: (await readDoc("samples", b))?.samples || [],
+          recipes: (await readDoc("recipes", b))?.recipes || [],
+          suppliers: (await readDoc("suppliers", b))?.suppliers || [],
+          purchases: (await readDoc("purchases", b))?.purchases || [],
         };
       }
       const backup = {
@@ -4617,6 +5120,14 @@ function AuthenticatedApp() {
             </button>
             {isBoss && (
               <button
+                onClick={() => setShowMerge(!showMerge)}
+                className="flex items-center gap-1 text-[11px] text-zinc-500"
+              >
+                <GitMerge size={13} /> Merge
+              </button>
+            )}
+            {isBoss && (
+              <button
                 onClick={() => setShowBulkImport(!showBulkImport)}
                 className="flex items-center gap-1 text-[11px] text-zinc-500"
               >
@@ -4633,11 +5144,30 @@ function AuthenticatedApp() {
         ) : tab === "dashboard" && isBoss ? (
           <Dashboard meta={meta} items={combined} batches={batches} sales={sales} canViewCosting={canViewCosting} />
         ) : tab === "overview" && isBoss ? (
-          <CombinedDashboard brandsData={allBrandsData} sharedItems={sharedItems} canViewCosting={canViewCosting} />
+          <CombinedDashboard brandsData={allBrandsData} sharedItems={liveShared} canViewCosting={canViewCosting} />
         ) : tab === "stocklist" && isBoss ? (
-          <StockListView brandsData={allBrandsData} sharedItems={sharedItems} canViewCosting={canViewCosting} />
+          <StockListView brandsData={allBrandsData} sharedItems={liveShared} canViewCosting={canViewCosting} />
         ) : tab === "items" ? (
           <>
+            {showMerge && (
+              <MergeItemsTool
+                accent={meta.accent}
+                items={items}
+                sharedItems={sharedItems}
+                recordsByBrand={Object.fromEntries(Object.keys(BRANDS).map((key) => {
+                  const prodHooks = { urbnfettch: urbnfettchProd, homecare: homecareProd, textiles: textilesProd };
+                  const salesHooks = { urbnfettch: urbnfettchSales, homecare: homecareSales, textiles: textilesSales };
+                  return [key, {
+                    batches: prodHooks[key].batches,
+                    sales: salesHooks[key].sales,
+                    recipes: mastersByBrand[key].recipes.rows,
+                    purchases: mastersByBrand[key].purchases.rows,
+                    suppliers: mastersByBrand[key].suppliers.rows,
+                  }];
+                }))}
+                onApply={applyMerge}
+              />
+            )}
             {showBulkImport && (
               <BulkImportForm
                 accent={meta.accent}
@@ -4711,6 +5241,7 @@ function AuthenticatedApp() {
                 containers={containers}
                 finishedGoods={finishedGoods}
                 batches={batches}
+                recipes={recipes}
                 canViewCosting={canViewCosting}
                 editingBatch={editingBatch}
                 onClose={() => { setShowProdForm(false); setEditingBatch(null); }}
@@ -4733,6 +5264,8 @@ function AuthenticatedApp() {
                   isBoss={isBoss}
                   canViewCosting={canViewCosting}
                   canEditProduction={canEditProduction}
+                  tests={tests}
+                  recipes={recipes}
                   onDelete={deleteBatch}
                   onUpdateCosting={updateBatchCosting}
                   onEdit={(b) => { setEditingBatch(b); setShowProdForm(false); }}
@@ -4740,8 +5273,50 @@ function AuthenticatedApp() {
               ))}
             </div>
           </>
+        ) : tab === "recipes" ? (
+          <RecipeBook
+            accent={meta.accent}
+            name={session.name}
+            recipes={recipes}
+            finishedGoods={finishedGoods}
+            rawMaterials={rawMaterials}
+            onCreateProduct={createFinishedGood}
+            onSave={saveRecipe}
+          />
+        ) : tab === "purchases" && canEnterPrice ? (
+          <PurchasesScreen
+            accent={meta.accent}
+            name={session.name}
+            suppliers={suppliers}
+            purchases={purchases}
+            items={combined}
+            onSaveSupplier={saveSupplier}
+            onSavePurchase={logPurchase}
+          />
         ) : tab === "costing" && canViewCosting ? (
-          <CostCalculator accent={meta.accent} rawMaterials={rawMaterials} containers={containers} />
+          <div className="space-y-3">
+            <div className="flex gap-1.5">
+              {[{ key: "dashboard", label: "Dashboard" }, { key: "trial", label: "Trial calculator" }].map((view) => (
+                <button
+                  key={view.key}
+                  onClick={() => setCostView(view.key)}
+                  className="px-3 py-1.5 rounded-full text-xs font-medium"
+                  style={{
+                    background: costView === view.key ? meta.accent : "transparent",
+                    color: costView === view.key ? "#ffffff" : "#6B7280",
+                    border: costView === view.key ? "none" : "1px solid #00000014",
+                  }}
+                >
+                  {view.label}
+                </button>
+              ))}
+            </div>
+            {costView === "trial" ? (
+              <CostCalculator accent={meta.accent} rawMaterials={rawMaterials} containers={containers} />
+            ) : (
+              <CostingDashboard accent={meta.accent} items={combined} batches={batches} purchases={purchases} />
+            )}
+          </div>
         ) : tab === "sales" ? (
           <>
             {canIssueSample && (
@@ -4817,6 +5392,9 @@ function AuthenticatedApp() {
                     accent={meta.accent}
                     name={session.name}
                     editingTest={editingTest}
+                    batches={batches}
+                    recipes={recipes}
+                    finishedGoods={finishedGoods}
                     onClose={() => { setShowLabForm(false); setEditingTest(null); }}
                     onSubmit={editingTest ? updateLabTest : addLabTest}
                   />
