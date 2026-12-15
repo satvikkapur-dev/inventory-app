@@ -13,6 +13,8 @@ import {
   supplierParties,
 } from "./books.js";
 import { round2 } from "./stock.js";
+import { buildPartyStatementHTML, buildTradeDocHTML } from "./printdocs.js";
+import { openPrintable } from "./printdoc.js";
 
 const inputCls =
   "w-full bg-white text-sm text-zinc-900 rounded-lg px-3 py-2 outline-none border border-zinc-200 focus:border-zinc-400 placeholder:text-zinc-400";
@@ -75,6 +77,18 @@ function AddButton({ accent, label, onClick }) {
 
 function Empty({ text }) {
   return <p className="text-sm text-zinc-500 text-center py-10">{text}</p>;
+}
+
+function PdfButton({ accent, onClick, label = "Download PDF" }) {
+  return (
+    <button onClick={onClick} className="mt-2 flex items-center gap-1 text-xs font-medium" style={{ color: accent }}>
+      <Download size={12} /> {label}
+    </button>
+  );
+}
+
+function printTrade(kind, doc, party, divisionLabel, refs) {
+  openPrintable(buildTradeDocHTML({ kind, doc, party: party || { name: doc.customerName || doc.supplierName || "" }, divisionLabel, refs: refs || [] }));
 }
 
 function DocCard({ title, meta, amount, children }) {
@@ -157,6 +171,7 @@ export function PurchaseOrdersPanel({ accent, suppliers, items, purchaseOrders, 
                   );
                 })}
               </div>
+              <PdfButton accent={accent} onClick={() => printTrade("po", order, partyOf(suppliers, order.supplierId))} />
             </DocCard>
           );
         })}
@@ -166,7 +181,7 @@ export function PurchaseOrdersPanel({ accent, suppliers, items, purchaseOrders, 
   );
 }
 
-export function GoodsReceiptPanel({ accent, purchaseOrders, goodsReceipts, onSave }) {
+export function GoodsReceiptPanel({ accent, suppliers, purchaseOrders, goodsReceipts, onSave }) {
   const [open, setOpen] = useState(false);
   const [poId, setPoId] = useState("");
   const [date, setDate] = useState(todayStr());
@@ -218,6 +233,7 @@ export function GoodsReceiptPanel({ accent, purchaseOrders, goodsReceipts, onSav
                 </div>
               ))}
             </div>
+            <PdfButton accent={accent} onClick={() => printTrade("grn", grn, partyOf(suppliers, grn.supplierId))} />
           </DocCard>
         ))}
       </div>
@@ -226,7 +242,7 @@ export function GoodsReceiptPanel({ accent, purchaseOrders, goodsReceipts, onSav
   );
 }
 
-export function PurchaseBillsPanel({ accent, goodsReceipts, purchaseBills, onSave }) {
+export function PurchaseBillsPanel({ accent, supplierList, goodsReceipts, purchaseBills, onSave }) {
   const [open, setOpen] = useState(false);
   const [supplierId, setSupplierId] = useState("");
   const [date, setDate] = useState(todayStr());
@@ -289,6 +305,7 @@ export function PurchaseBillsPanel({ accent, goodsReceipts, purchaseBills, onSav
               ))}
             </div>
             {Number(bill.freight) > 0 && <div className="text-[11px] text-zinc-400 mt-1">Freight {money(bill.freight)}</div>}
+            <PdfButton accent={accent} onClick={() => printTrade("bill", bill, partyOf(supplierList, bill.supplierId), "", (bill.grnIds || []).map((id) => (partyOf(goodsReceipts, id) || {}).number).filter(Boolean))} />
           </DocCard>
         ))}
       </div>
@@ -324,7 +341,7 @@ export function SalesDesk({
         <SalesOrders accent={accent} parties={parties} items={stockable} salesOrders={salesOrders} challans={challans} onSave={onSaveOrder} />
       )}
       {section === "challans" && (
-        <Challans accent={accent} salesOrders={salesOrders} challans={challans} onSave={onSaveChallan} />
+        <Challans accent={accent} brandLabel={brandLabel} parties={parties} salesOrders={salesOrders} challans={challans} onSave={onSaveChallan} />
       )}
       {section === "invoices" && (
         <Invoices accent={accent} brandLabel={brandLabel} challans={challans} invoices={invoices} onSave={onSaveInvoice} onPrint={onPrint} />
@@ -411,7 +428,7 @@ function SalesOrders({ accent, parties, items, salesOrders, challans, onSave }) 
   );
 }
 
-function Challans({ accent, salesOrders, challans, onSave }) {
+function Challans({ accent, brandLabel, parties, salesOrders, challans, onSave }) {
   const [open, setOpen] = useState(false);
   const [soId, setSoId] = useState("");
   const [date, setDate] = useState(todayStr());
@@ -463,6 +480,7 @@ function Challans({ accent, salesOrders, challans, onSave }) {
                 </div>
               ))}
             </div>
+            <PdfButton accent={accent} onClick={() => printTrade("challan", challan, partyOf(parties, challan.customerId), brandLabel)} />
           </DocCard>
         ))}
       </div>
@@ -503,7 +521,7 @@ function Invoices({ accent, brandLabel, challans, invoices, onSave, onPrint }) {
 
   return (
     <>
-      <p className="text-[11px] text-zinc-500 mb-3">Invoice numbers start again each April. Print gives a PDF-ready page for URBNFETTCH, with no tax.</p>
+      <p className="text-[11px] text-zinc-500 mb-3">Invoice numbers start again each April. Download PDF gives an A4 invoice for URBNFETTCH, with no tax.</p>
       {open && (
         <Sheet accent={accent} title="SALES INVOICE" onClose={() => setOpen(false)}>
           <div className="grid grid-cols-2 gap-2">
@@ -537,7 +555,7 @@ function Invoices({ accent, brandLabel, challans, invoices, onSave, onPrint }) {
                 </div>
               ))}
             </div>
-            <button onClick={() => onPrint(invoice, brandLabel)} className="mt-2 text-xs font-medium" style={{ color: accent }}>Print / PDF</button>
+            <PdfButton accent={accent} onClick={() => onPrint(invoice, brandLabel)} />
           </DocCard>
         ))}
       </div>
@@ -730,9 +748,14 @@ function LedgerView({ accent, parties, suppliers, ledgerInput }) {
               <div className="text-sm font-semibold text-zinc-900">{selected.party.name}</div>
               <div className="text-xs mt-0.5" style={{ color: accent }}>{money(ledger.closing.amount)} {ledger.closing.side}</div>
             </div>
-            <button onClick={() => downloadCsv(`ledger-${selected.party.name}.csv`, ledgerCsvRows({ ...selected.party, kind: selected.kind }, ledger))} className="flex items-center gap-1 text-[11px] text-zinc-500">
-              <Download size={13} /> CSV
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              <button onClick={() => openPrintable(buildPartyStatementHTML({ party: selected.party, kind: selected.kind, ledger, asOf: ledgerInput.asOf }))} className="flex items-center gap-1 text-[11px] text-zinc-500">
+                <Download size={13} /> PDF
+              </button>
+              <button onClick={() => downloadCsv(`ledger-${selected.party.name}.csv`, ledgerCsvRows({ ...selected.party, kind: selected.kind }, ledger))} className="flex items-center gap-1 text-[11px] text-zinc-500">
+                <Download size={13} /> CSV
+              </button>
+            </div>
           </div>
           <div className="grid grid-cols-4 gap-1 mt-3">
             {["0-30", "31-60", "61-90", "90+"].map((bucket) => (

@@ -18,6 +18,7 @@ import {
   trialBalance,
 } from "./phase2.js";
 import { round2 } from "./stock.js";
+import { openPrintable } from "./printdoc.js";
 
 const inputCls = "w-full bg-white text-sm text-zinc-900 rounded-lg px-3 py-2 outline-none border border-zinc-200 focus:border-zinc-400";
 
@@ -48,11 +49,14 @@ function downloadCsv(filename, rows) {
   URL.revokeObjectURL(url);
 }
 
-function printReport(title, subtitle, headers, rows) {
-  const win = window.open("", "_blank");
-  if (!win) return;
-  win.document.write(buildReportHTML({ title, subtitle, headers, rows }));
-  win.document.close();
+function printReport(options) {
+  openPrintable(buildReportHTML(options));
+}
+
+function fmtDay(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value || ""));
+  if (!m) return String(value || "");
+  return Number(m[3]) + " " + ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(m[2]) - 1] + " " + m[1];
 }
 
 function Pills({ accent, value, onChange, tabs }) {
@@ -69,7 +73,7 @@ function Card({ children }) {
   return <div className="rounded-xl p-3.5 mb-2" style={{ background: "#fff", border: "1px solid #00000014" }}>{children}</div>;
 }
 
-export function BooksScreen({ accent, books, sales, purchases, onSaveJournal, onSaveAccount }) {
+export function BooksScreen({ accent, divisionLabel, books, sales, purchases, onSaveJournal, onSaveAccount }) {
   const [section, setSection] = useState("day");
   const [accountId, setAccountId] = useState("cash");
   const lines = useMemo(() => buildJournal({ ...books, sales, purchases }), [books, sales, purchases]);
@@ -83,15 +87,15 @@ export function BooksScreen({ accent, books, sales, purchases, onSaveJournal, on
   return (
     <>
       <Pills accent={accent} value={section} onChange={setSection} tabs={[{ key: "day", label: "Day book" }, { key: "cash", label: "Cash" }, { key: "bank", label: "Bank" }, { key: "ledger", label: "Ledger" }, { key: "trial", label: "Trial balance" }, { key: "entry", label: "New voucher" }]} />
-      {section === "day" && <LineList title="Day book" rows={day} />}
-      {section === "cash" && <LineList title="Cash book" rows={cash} />}
-      {section === "bank" && <LineList title="Bank book" rows={bank} />}
+      {section === "day" && <LineList title="Day book" subtitle={fmtDay(todayStr())} rows={day} accounts={accounts} divisionLabel={divisionLabel} />}
+      {section === "cash" && <LineList title="Cash book" subtitle={"As on " + fmtDay(todayStr())} rows={cash} accounts={accounts} divisionLabel={divisionLabel} />}
+      {section === "bank" && <LineList title="Bank book" subtitle={"As on " + fmtDay(todayStr())} rows={bank} accounts={accounts} divisionLabel={divisionLabel} />}
       {section === "ledger" && (
         <>
           <select value={accountId} onChange={(e) => setAccountId(e.target.value)} className={inputCls + " mb-2"}>
             {accounts.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
           </select>
-          <LineList title="Account ledger" rows={ledger} />
+          <LineList title="Account ledger" subtitle={(accounts.find((row) => row.id === accountId) || {}).name || accountId} rows={ledger} accounts={accounts} divisionLabel={divisionLabel} />
         </>
       )}
       {section === "trial" && (
@@ -101,7 +105,7 @@ export function BooksScreen({ accent, books, sales, purchases, onSaveJournal, on
             <div key={row.id} className="flex justify-between text-xs py-1"><span>{row.name}</span><span>{row.debit ? `Dr ${money(row.debit)}` : `Cr ${money(row.credit)}`}</span></div>
           ))}
           <div className="flex justify-between text-xs font-semibold pt-2">Dr {money(trial.debit)} · Cr {money(trial.credit)}</div>
-          <ReportButtons title="Trial balance" headers={["Account", "Debit", "Credit"]} rows={trial.rows.map((row) => [row.name, row.debit || "", row.credit || ""])} />
+          <ReportButtons title="Trial balance" subtitle={"As on " + fmtDay(todayStr())} divisionLabel={divisionLabel} totals headers={["Account", "Debit", "Credit"]} rows={trial.rows.map((row) => [row.name, row.debit || "", row.credit || ""])} />
         </Card>
       )}
       {section === "entry" && <VoucherEntry accent={accent} accounts={accounts} onSaveJournal={onSaveJournal} onSaveAccount={onSaveAccount} />}
@@ -109,7 +113,8 @@ export function BooksScreen({ accent, books, sales, purchases, onSaveJournal, on
   );
 }
 
-function LineList({ title, rows }) {
+function LineList({ title, subtitle, rows, accounts = [], divisionLabel }) {
+  const accountName = (id) => (accounts.find((row) => row.id === id) || {}).name || id;
   return (
     <Card>
       <div className="text-sm font-semibold mb-2">{title}</div>
@@ -120,16 +125,16 @@ function LineList({ title, rows }) {
           <div className="shrink-0">{line.debit ? `Dr ${money(line.debit)}` : `Cr ${money(line.credit)}`}</div>
         </div>
       ))}
-      <ReportButtons title={title} headers={["Date", "Particular", "Account", "Debit", "Credit"]} rows={rows.map((line) => [line.date, line.particular, line.accountId, line.debit || "", line.credit || ""])} />
+      <ReportButtons title={title} subtitle={subtitle} divisionLabel={divisionLabel} totals headers={["Date", "Particular", "Account", "Debit", "Credit"]} rows={rows.map((line) => [fmtDay(line.date), line.particular, accountName(line.accountId), line.debit || "", line.credit || ""])} />
     </Card>
   );
 }
 
-function ReportButtons({ title, headers, rows }) {
+function ReportButtons({ title, subtitle, divisionLabel, totals, strongRows, landscape, headers, rows }) {
   return (
     <div className="flex gap-3 mt-3">
       <button onClick={() => downloadCsv(`${title}.csv`, tableCsv(headers, rows))} className="flex items-center gap-1 text-[11px] text-zinc-500"><Download size={13} /> CSV</button>
-      <button onClick={() => printReport(title, "", headers, rows)} className="text-[11px] text-zinc-500">Print</button>
+      <button onClick={() => printReport({ title, subtitle, divisionLabel, totals, strongRows, landscape, headers, rows })} className="flex items-center gap-1 text-[11px] text-zinc-500"><Download size={13} /> PDF</button>
     </div>
   );
 }
@@ -189,7 +194,7 @@ function VoucherEntry({ accent, accounts, onSaveJournal, onSaveAccount }) {
   );
 }
 
-export function ReportsScreen({ accent, books, sales, purchases, items }) {
+export function ReportsScreen({ accent, divisionLabel, books, sales, purchases, items }) {
   const today = todayStr();
   const fy = financialYearRange(today);
   const [from, setFrom] = useState(fy.from);
@@ -226,12 +231,12 @@ export function ReportsScreen({ accent, books, sales, purchases, items }) {
         <div className="text-sm font-semibold">Profit and loss</div>
         <p className="text-[10px] text-zinc-400 mb-2">Closing stock is what is on hand now, valued at lot cost. {fy.label}</p>
         {plRows.map((row) => <div key={row[0]} className="flex justify-between text-xs py-1"><span>{row[0]}</span><span>{money(row[1])}</span></div>)}
-        <ReportButtons title="Profit and loss" headers={["", "Amount"]} rows={plRows} />
+        <ReportButtons title="Profit and loss" subtitle={fmtDay(from) + " to " + fmtDay(to)} divisionLabel={divisionLabel} strongRows={["Gross profit", "Net profit"]} headers={["Particulars", "Amount"]} rows={plRows} />
       </Card>
       <Card>
         <div className="text-sm font-semibold">Balance sheet {statements.balanced ? "" : "· check"}</div>
         {bsRows.map((row) => <div key={row[0]} className="flex justify-between text-xs py-1"><span>{row[0]}</span><span>{money(row[1])}</span></div>)}
-        <ReportButtons title="Balance sheet" headers={["", "Amount"]} rows={bsRows} />
+        <ReportButtons title="Balance sheet" subtitle={"As on " + fmtDay(to)} divisionLabel={divisionLabel} headers={["Particulars", "Amount"]} rows={bsRows} />
       </Card>
       <Card>
         <div className="text-sm font-semibold mb-2">Stock summary</div>
@@ -241,7 +246,7 @@ export function ReportsScreen({ accent, books, sales, purchases, items }) {
             <span className="shrink-0">In {row.inward} · Out {row.outward} · {row.closing}{row.unit} · {money(row.value)}</span>
           </div>
         ))}
-        <ReportButtons title="Stock summary" headers={["Item", "Godown", "In", "Out", "Closing", "Unit", "Value"]} rows={summary.map((row) => [row.itemName, row.godownName, row.inward, row.outward, row.closing, row.unit, row.value])} />
+        <ReportButtons title="Stock summary" subtitle={"As on " + fmtDay(todayStr())} divisionLabel={divisionLabel} totals={["Value"]} landscape headers={["Item", "Godown", "In", "Out", "Closing", "Unit", "Value"]} rows={summary.map((row) => [row.itemName, row.godownName, row.inward, row.outward, row.closing, row.unit, row.value])} />
       </Card>
     </>
   );
