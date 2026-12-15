@@ -3,6 +3,7 @@
 // that was already stored on it; that figure is only read back.
 
 import { normName, peelLotsUsed, round2 } from "./stock.js";
+import { buildTradeDocHTML } from "./printdocs.js";
 
 const BELOW_20 = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen", "Seventeen", "Eighteen", "Nineteen"];
 const TENS = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"];
@@ -643,46 +644,7 @@ export function outstandingDashboard({
   };
 }
 
-function esc(value) {
-  return String(value == null ? "" : value).replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]));
-}
-
-export function buildInvoiceHTML({ invoice, party, divisionLabel }) {
-  const lines = (invoice && invoice.lines) || [];
-  const total = invoiceAmount(invoice);
-  const rows = lines.map((line) => {
-    const amount = round2((Number(line.qty) || 0) * (Number(line.rate) || 0));
-    return `<tr><td>${esc(line.itemName)}</td><td class="num">${esc(line.qty)} ${esc(line.unit || "")}</td><td class="num">${Number(line.rate || 0).toFixed(2)}</td><td class="num">${amount.toFixed(2)}</td></tr>`;
-  }).join("");
-  return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>${esc(invoice && invoice.number)}</title>
-<style>
-  body { font-family: Arial, sans-serif; color: #1a1a1a; margin: 32px; }
-  h1 { font-size: 22px; letter-spacing: 1px; margin: 0; }
-  .sub { color: #4b5563; font-size: 12px; margin-top: 2px; }
-  table { width: 100%; border-collapse: collapse; margin-top: 18px; }
-  th, td { border-bottom: 1px solid #e5e7eb; text-align: left; padding: 8px 6px; font-size: 13px; }
-  th { font-size: 11px; letter-spacing: 0.4px; color: #6b7280; }
-  .num { text-align: right; }
-  .total { font-weight: 700; font-size: 15px; }
-  .words { margin-top: 12px; font-size: 13px; }
-  button { margin-top: 18px; }
-  @media print { button { display: none; } }
-</style></head><body>
-  <h1>URBNFETTCH</h1>
-  <div class="sub">${esc(divisionLabel || "")} · Sales invoice</div>
-  <p style="margin-top:18px;font-size:13px;">
-    <strong>${esc(invoice && invoice.number)}</strong><br>
-    Date ${esc(invoice && invoice.date)}<br>
-    ${esc((party && party.name) || (invoice && invoice.customerName) || "")}<br>
-    ${esc((party && party.address) || "")}
-  </p>
-  <table>
-    <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
-    <tbody>${rows}</tbody>
-    <tfoot><tr><td colspan="3" class="total">Total</td><td class="num total">${total.toFixed(2)}</td></tr></tfoot>
-  </table>
-  <div class="words">${esc(amountInWords(total))}</div>
-  <button onclick="window.print()">Print / Save as PDF</button>
-</body></html>`;
+// The printable invoice now uses the shared document system (printdocs.js).
+export function buildInvoiceHTML({ invoice, party, divisionLabel, refs = [], now, logoUrl }) {
+  return buildTradeDocHTML({ kind: "invoice", doc: invoice, party, divisionLabel, refs, now, logoUrl });
 }

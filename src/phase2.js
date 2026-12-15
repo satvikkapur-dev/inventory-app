@@ -5,6 +5,7 @@
 
 import { daysBetween, financialYearLabel, buildPartyLedger, customerParties, legacyPurchaseAmount, invoiceAmount, noteAmount } from "./books.js";
 import { avgCostOf, normName, round2, uid } from "./stock.js";
+import { buildReportHTML as buildSharedReportHTML } from "./printdocs.js";
 
 export function prepareCancel(doc, by, at) {
   const snapshot = { ...doc };
@@ -491,21 +492,7 @@ export function tableCsv(headers, rows) {
   return [headers, ...rows];
 }
 
-function esc(value) {
-  return String(value == null ? "" : value).replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]));
-}
-
-export function buildReportHTML({ title, subtitle, headers, rows }) {
-  const head = headers.map((cell) => `<th>${esc(cell)}</th>`).join("");
-  const body = rows.map((row) => `<tr>${row.map((cell) => `<td>${esc(cell)}</td>`).join("")}</tr>`).join("");
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(title)}</title>
-<style>
-body{font-family:Arial,sans-serif;margin:24px;color:#1a1a1a}h1{font-size:20px;letter-spacing:1px;margin:0}
-table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border-bottom:1px solid #e5e7eb;text-align:left;padding:6px;font-size:12px}
-button{margin-top:16px}@media print{button{display:none}}
-</style></head><body>
-<h1>URBNFETTCH</h1><p>${esc(title)}${subtitle ? ` · ${esc(subtitle)}` : ""}</p>
-<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>
-<button onclick="window.print()">Print / Save as PDF</button>
-</body></html>`;
+// Book and report printouts now use the shared document system (printdocs.js).
+export function buildReportHTML(options) {
+  return buildSharedReportHTML(options);
 }

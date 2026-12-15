@@ -613,9 +613,9 @@ export function PurchasesScreen({
       {section === "orders" ? (
         <PurchaseOrdersPanel accent={accent} suppliers={suppliers || []} items={items} purchaseOrders={purchaseOrders} goodsReceipts={goodsReceipts} onSave={onSavePo} />
       ) : section === "receipts" ? (
-        <GoodsReceiptPanel accent={accent} purchaseOrders={purchaseOrders} goodsReceipts={goodsReceipts} onSave={onSaveGrn} />
+        <GoodsReceiptPanel accent={accent} suppliers={suppliers || []} purchaseOrders={purchaseOrders} goodsReceipts={goodsReceipts} onSave={onSaveGrn} />
       ) : section === "bills" ? (
-        <PurchaseBillsPanel accent={accent} goodsReceipts={goodsReceipts} purchaseBills={purchaseBills} onSave={onSaveBill} />
+        <PurchaseBillsPanel accent={accent} supplierList={suppliers || []} goodsReceipts={goodsReceipts} purchaseBills={purchaseBills} onSave={onSaveBill} />
       ) : section === "suppliers" ? (
         <>
           {(showSupplier || editingSupplier) && (

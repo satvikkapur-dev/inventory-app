@@ -38,6 +38,8 @@ import {
   recipeChoices,
 } from "./masters";
 import { AccountsDesk, SalesDesk } from "./books.jsx";
+import { buildBatchSheetHTML, buildItemReportHTML, buildItemsReportHTML, buildLabReportHTML, buildStockListReportHTML } from "./printdocs.js";
+import { openPrintable } from "./printdoc.js";
 import { AuditScreen, BooksScreen, CorrectionsScreen, DailySummaryScreen, ExpiryScreen, GodownScreen, RemindersScreen, ReportsScreen } from "./phase2.jsx";
 import { cancelBlocker, godownList, moduleAccess, periodLocked, prepareCancel, prepareEdit, toBaseQty, auditEntry } from "./phase2.js";
 import { reverseChallanStock, reverseGoodsReceipt, reverseNoteStock, reviseGoodsReceipt } from "./stock";
@@ -161,465 +163,6 @@ function compactINR(n) {
 }
 
 const PIE_COLORS = ["#155830", "#59A249", "#3E8E86", "#D9A441", "#A8672A", "#8A8F98", "#D1453B", "#4B5563"];
-
-// Builds a full, print-ready HTML document for a lab test — opened in a new
-// tab so the user can "Print / Save as PDF" a professional-looking report.
-function buildLabReportHTML(test, brandLabel, extras = {}) {
-  const { customerName, totalQty } = extras;
-  const rows = test.parameters
-    .map((p) => {
-      const spec = p.specMin != null || p.specMax != null
-        ? `${p.specMin != null ? p.specMin : "–"} – ${p.specMax != null ? p.specMax : "–"}${p.unit || ""}`
-        : "No spec set";
-      const statusClass = p.pass === true ? "pass" : p.pass === false ? "fail" : "neutral";
-      const statusLabel = p.pass === true ? "PASS" : p.pass === false ? "FAIL" : "—";
-      const resultDisplay = `${p.result}${typeof p.result === "number" ? (p.unit || "") : ""}`;
-      return `
-        <tr>
-          <td>${p.name}</td>
-          <td>${p.testMethod || "–"}</td>
-          <td class="num">${resultDisplay}</td>
-          <td class="num">${spec}</td>
-          <td class="status ${statusClass}">${statusLabel}</td>
-        </tr>`;
-    })
-    .join("");
-
-  return `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8" />
-<title>Certificate of Analysis — ${test.testingNumber}</title>
-<style>
-  @page { margin: 24mm 18mm; }
-  * { box-sizing: border-box; }
-  body { font-family: Georgia, 'Times New Roman', serif; color: #1a1a1a; margin: 0; padding: 40px; }
-  .letterhead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-  .logo { height: 72px; display: block; }
-  .division { font-family: Arial, sans-serif; font-size: 10px; font-weight: 700; color: #4B5563; letter-spacing: 1.5px; text-transform: uppercase; }
-  .rule { border: none; border-top: 1px solid #155830; margin: 0 0 20px; }
-  .doc-title { font-family: Arial, sans-serif; font-size: 14px; font-weight: 700; letter-spacing: 2px; text-align: center; margin: 20px 0 4px; text-transform: uppercase; color: #1a1a1a; }
-  .doc-sub { font-family: Arial, sans-serif; font-size: 10px; text-align: center; color: #888; margin-bottom: 28px; letter-spacing: 1.5px; text-transform: uppercase; }
-  .meta { width: 100%; border-collapse: collapse; margin-bottom: 26px; font-family: Arial, sans-serif; font-size: 12px; }
-  .meta td { padding: 5px 0; }
-  .meta td.label { color: #888; width: 140px; text-transform: uppercase; letter-spacing: 0.5px; font-size: 10px; }
-  .meta td.value { font-weight: 600; color: #1a1a1a; }
-  table.results { width: 100%; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 12px; margin-bottom: 4px; }
-  table.results th { text-align: left; background: #F3F5F4; padding: 10px 12px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: #555; border-bottom: 1px solid #1a1a1a; }
-  table.results td { padding: 10px 12px; border-bottom: 1px solid #e5e5e5; }
-  table.results td.num { font-family: 'Courier New', monospace; }
-  table.results td.status { font-weight: 700; letter-spacing: 0.5px; }
-  table.results td.status.pass { color: #2E9E5B; }
-  table.results td.status.fail { color: #D1453B; }
-  table.results td.status.neutral { color: #8A8F98; }
-  .conclusion { font-family: Arial, sans-serif; font-size: 11px; text-align: center; margin: 0 0 30px; padding: 16px 0; border-top: 1px solid #1a1a1a; }
-  .conclusion .label { color: #555; text-transform: uppercase; letter-spacing: 1px; font-size: 10px; margin-right: 6px; }
-  .conclusion .value { font-weight: 700; letter-spacing: 1px; }
-  .conclusion .value.pass { color: #2E9E5B; }
-  .conclusion .value.fail { color: #D1453B; }
-  .conclusion .value.neutral { color: #8A8F98; }
-  .disclaimer { font-family: Arial, sans-serif; font-size: 10px; color: #999; text-align: center; font-style: italic; margin-bottom: 40px; }
-  .footer { margin-top: 20px; font-family: Arial, sans-serif; font-size: 10px; color: #999; display: flex; justify-content: space-between; border-top: 1px solid #eee; padding-top: 14px; }
-  .print-bar { text-align: center; margin-bottom: 24px; }
-  .print-bar button { font-family: Arial, sans-serif; background: #155830; color: #fff; border: none; padding: 10px 22px; border-radius: 6px; font-size: 13px; cursor: pointer; }
-  @media print { .print-bar { display: none; } body { padding: 0; } }
-</style>
-</head>
-<body>
-  <div class="print-bar"><button onclick="window.print()">Print / Save as PDF</button></div>
-
-  <div class="letterhead">
-    <img class="logo" src="${window.location.origin}/logo-urbnfettch.png" alt="URBNFETTCH — a unit of Sanil Chemicals" />
-    <div class="division">${brandLabel}</div>
-  </div>
-
-  <hr class="rule" />
-
-  <div class="doc-title">Certificate of Analysis</div>
-  <div class="doc-sub">Laboratory Test Report</div>
-
-  <table class="meta">
-    <tr><td class="label">Testing No.</td><td class="value">${test.testingNumber}</td></tr>
-    ${test.batchNumber ? `<tr><td class="label">Batch No.</td><td class="value">${test.batchNumber}</td></tr>` : ""}
-    <tr><td class="label">Product / Sample</td><td class="value">${test.productName}</td></tr>
-    <tr><td class="label">Date of Testing</td><td class="value">${test.date}</td></tr>
-    ${customerName ? `<tr><td class="label">Customer</td><td class="value">${customerName}</td></tr>` : ""}
-    ${totalQty ? `<tr><td class="label">Total Quantity</td><td class="value">${totalQty}</td></tr>` : ""}
-  </table>
-
-  <table class="results">
-    <thead>
-      <tr><th>Test Parameter</th><th>Test Method</th><th>Result</th><th>Specification</th><th>Status</th></tr>
-    </thead>
-    <tbody>
-      ${rows}
-    </tbody>
-  </table>
-
-  <div class="conclusion">
-    <span class="label">Overall Result</span>
-    <span class="value ${test.overallPass === true ? "pass" : test.overallPass === false ? "fail" : "neutral"}">${test.overallPass === true ? "PASS" : test.overallPass === false ? "FAIL" : "RESULTS LOGGED"}</span>
-  </div>
-
-  <div class="disclaimer">This is a system-generated report and does not require a signature.</div>
-
-  <div class="footer">
-    <span>Generated ${fmtDate(new Date().toISOString())}</span>
-    <span>System-generated report — URBNFETTCH ERP System</span>
-  </div>
-</body>
-</html>`;
-}
-
-// Builds a corporate-style printable inventory report for whatever item
-// list/filter is currently visible in the Items tab.
-function buildItemsReportHTML(items, brandLabel, filterLabel, canViewCosting) {
-  const lowCount = items.filter((i) => i.qty <= i.threshold).length;
-
-  const rows = items
-    .map((i) => {
-      const low = i.qty <= i.threshold;
-      const avg = canViewCosting ? avgCostOf(i) : 0;
-      return `
-        <tr>
-          <td>${i.name}</td>
-          <td>${i.category}</td>
-          <td class="num">${fmtQty(i.qty)}${i.unit}</td>
-          <td class="num">${i.threshold}${i.unit}</td>
-          <td class="status ${low ? "fail" : "pass"}">${low ? "LOW STOCK" : "OK"}</td>
-          <td>${i.supplier?.name || "–"}</td>
-          ${canViewCosting ? `<td class="num">${avg > 0 ? `₹${avg.toFixed(2)}/${i.unit}` : "–"}</td>` : ""}
-        </tr>`;
-    })
-    .join("");
-
-  return `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8" />
-<title>Inventory Report — ${filterLabel}</title>
-<style>
-  @page { margin: 24mm 18mm; }
-  * { box-sizing: border-box; }
-  body { font-family: Georgia, 'Times New Roman', serif; color: #1a1a1a; margin: 0; padding: 40px; }
-  .logo { height: 110px; display: block; margin-bottom: 12px; }
-  .tagline { font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; color: #155830; letter-spacing: 1.5px; margin-bottom: 14px; }
-  .doc-title { font-family: Arial, sans-serif; font-size: 15px; font-weight: 700; letter-spacing: 2px; text-align: center; margin: 36px 0 4px; text-transform: uppercase; color: #155830; }
-  .doc-sub { font-family: Arial, sans-serif; font-size: 11px; text-align: center; color: #888; margin-bottom: 32px; letter-spacing: 1px; }
-  .rule { border: none; border-top: 2px solid #155830; margin: 0 0 24px; }
-  .meta { width: 100%; border-collapse: collapse; margin-bottom: 28px; font-family: Arial, sans-serif; font-size: 12px; }
-  .meta td { padding: 6px 0; }
-  .meta td.label { color: #888; width: 140px; text-transform: uppercase; letter-spacing: 0.5px; font-size: 10px; }
-  .meta td.value { font-weight: 600; color: #1a1a1a; }
-  table.results { width: 100%; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 12px; margin-bottom: 28px; }
-  table.results th { text-align: left; background: #F3F5F4; padding: 10px 12px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: #555; border-bottom: 2px solid #155830; }
-  table.results td { padding: 10px 12px; border-bottom: 1px solid #e5e5e5; }
-  table.results td.num { font-family: 'Courier New', monospace; }
-  table.results td.status { font-weight: 700; letter-spacing: 0.5px; font-size: 11px; }
-  table.results td.status.pass { color: #2E9E5B; }
-  table.results td.status.fail { color: #D1453B; }
-  .summary { display: flex; justify-content: center; gap: 48px; margin: 8px 0 36px; font-family: Arial, sans-serif; text-align: center; }
-  .summary .num { font-size: 24px; font-weight: 800; color: #155830; }
-  .summary .lbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: #888; margin-top: 2px; }
-  .summary .num.alert { color: #D1453B; }
-  .footer { margin-top: 60px; font-family: Arial, sans-serif; font-size: 10px; color: #999; display: flex; justify-content: space-between; border-top: 1px solid #eee; padding-top: 14px; }
-  .disclaimer { margin-top: 40px; font-family: Arial, sans-serif; font-size: 10px; color: #999; text-align: center; font-style: italic; }
-  .print-bar { text-align: center; margin-bottom: 24px; }
-  .print-bar button { font-family: Arial, sans-serif; background: #155830; color: #fff; border: none; padding: 10px 22px; border-radius: 6px; font-size: 13px; cursor: pointer; }
-  @media print { .print-bar { display: none; } body { padding: 0; } }
-</style>
-</head>
-<body>
-  <div class="print-bar"><button onclick="window.print()">Print / Save as PDF</button></div>
-
-  <img class="logo" src="${window.location.origin}/logo-urbnfettch.png" alt="URBNFETTCH — a unit of Sanil Chemicals" />
-  <div class="tagline">${brandLabel.toUpperCase()}</div>
-
-  <hr class="rule" />
-
-  <div class="doc-title">Inventory Report</div>
-  <div class="doc-sub">${filterLabel}</div>
-
-  <table class="meta">
-    <tr><td class="label">Division</td><td class="value">${brandLabel}</td></tr>
-    <tr><td class="label">Filter</td><td class="value">${filterLabel}</td></tr>
-    <tr><td class="label">Date</td><td class="value">${new Date().toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" })}</td></tr>
-  </table>
-
-  <div class="summary">
-    <div><div class="num">${items.length}</div><div class="lbl">Item${items.length !== 1 ? "s" : ""}</div></div>
-    <div><div class="num ${lowCount > 0 ? "alert" : ""}">${lowCount}</div><div class="lbl">At/Below Reorder</div></div>
-  </div>
-
-  <table class="results">
-    <thead>
-      <tr>
-        <th>Item</th><th>Category</th><th>Qty</th><th>Reorder At</th><th>Status</th><th>Supplier</th>${canViewCosting ? "<th>Avg Cost</th>" : ""}
-      </tr>
-    </thead>
-    <tbody>
-      ${rows || `<tr><td colspan="${canViewCosting ? 7 : 6}" style="text-align:center;color:#999;padding:24px;">No items in this view.</td></tr>`}
-    </tbody>
-  </table>
-
-  <div class="disclaimer">This is a system-generated report and does not require a signature.</div>
-
-  <div class="footer">
-    <span>Generated ${fmtDate(new Date().toISOString())}</span>
-    <span>System-generated report — URBNFETTCH ERP System</span>
-  </div>
-</body>
-</html>`;
-}
-
-// Printable version of the Stock List view — one table per section
-// (each division, then Shared last) instead of the single flat table
-// buildItemsReportHTML produces, matching how the screen groups them.
-function buildStockListReportHTML(sections, filterLabel, canViewCosting) {
-  const totalItems = sections.reduce((n, s) => n + s.items.length, 0);
-  const totalLow = sections.reduce((n, s) => n + s.items.filter((i) => i.qty <= i.threshold).length, 0);
-
-  const sectionsHTML = sections
-    .map((s) => {
-      const rows = s.items
-        .map((i) => {
-          const low = i.qty <= i.threshold;
-          const avg = canViewCosting ? avgCostOf(i) : 0;
-          return `
-            <tr>
-              <td>${i.name}</td>
-              <td>${i.category}</td>
-              <td class="num">${fmtQty(i.qty)}${i.unit}</td>
-              <td class="num">${i.threshold}${i.unit}</td>
-              <td class="status ${low ? "fail" : "pass"}">${low ? "LOW STOCK" : "OK"}</td>
-              <td>${i.supplier?.name || "–"}</td>
-              ${canViewCosting ? `<td class="num">${avg > 0 ? `₹${avg.toFixed(2)}/${i.unit}` : "–"}</td>` : ""}
-            </tr>`;
-        })
-        .join("");
-      return `
-        <div class="section-title">${s.label} <span style="font-weight:400;color:#888;text-transform:none;letter-spacing:0;">(${s.items.length} item${s.items.length !== 1 ? "s" : ""})</span></div>
-        <table class="results">
-          <thead>
-            <tr>
-              <th>Item</th><th>Category</th><th>Qty</th><th>Reorder At</th><th>Status</th><th>Supplier</th>${canViewCosting ? "<th>Avg Cost</th>" : ""}
-            </tr>
-          </thead>
-          <tbody>
-            ${rows || `<tr><td colspan="${canViewCosting ? 7 : 6}" style="text-align:center;color:#999;padding:16px;">No items in this section for this filter.</td></tr>`}
-          </tbody>
-        </table>`;
-    })
-    .join("");
-
-  return `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8" />
-<title>Stock List — ${filterLabel}</title>
-<style>
-  @page { margin: 24mm 18mm; }
-  * { box-sizing: border-box; }
-  body { font-family: Georgia, 'Times New Roman', serif; color: #1a1a1a; margin: 0; padding: 40px; }
-  .logo { height: 110px; display: block; margin-bottom: 12px; }
-  .tagline { font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; color: #155830; letter-spacing: 1.5px; margin-bottom: 14px; }
-  .doc-title { font-family: Arial, sans-serif; font-size: 15px; font-weight: 700; letter-spacing: 2px; text-align: center; margin: 36px 0 4px; text-transform: uppercase; color: #155830; }
-  .doc-sub { font-family: Arial, sans-serif; font-size: 11px; text-align: center; color: #888; margin-bottom: 32px; letter-spacing: 1px; }
-  .rule { border: none; border-top: 2px solid #155830; margin: 0 0 24px; }
-  .meta { width: 100%; border-collapse: collapse; margin-bottom: 28px; font-family: Arial, sans-serif; font-size: 12px; }
-  .meta td { padding: 6px 0; }
-  .meta td.label { color: #888; width: 140px; text-transform: uppercase; letter-spacing: 0.5px; font-size: 10px; }
-  .meta td.value { font-weight: 600; color: #1a1a1a; }
-  .section-title { font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #155830; margin: 28px 0 10px; }
-  table.results { width: 100%; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 12px; margin-bottom: 8px; page-break-inside: auto; }
-  table.results tr { page-break-inside: avoid; }
-  table.results th { text-align: left; background: #F3F5F4; padding: 10px 12px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: #555; border-bottom: 2px solid #155830; }
-  table.results td { padding: 10px 12px; border-bottom: 1px solid #e5e5e5; }
-  table.results td.num { font-family: 'Courier New', monospace; }
-  table.results td.status { font-weight: 700; letter-spacing: 0.5px; font-size: 11px; }
-  table.results td.status.pass { color: #2E9E5B; }
-  table.results td.status.fail { color: #D1453B; }
-  .summary { display: flex; justify-content: center; gap: 48px; margin: 8px 0 20px; font-family: Arial, sans-serif; text-align: center; }
-  .summary .num { font-size: 24px; font-weight: 800; color: #155830; }
-  .summary .lbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: #888; margin-top: 2px; }
-  .summary .num.alert { color: #D1453B; }
-  .footer { margin-top: 40px; font-family: Arial, sans-serif; font-size: 10px; color: #999; display: flex; justify-content: space-between; border-top: 1px solid #eee; padding-top: 14px; }
-  .disclaimer { margin-top: 28px; font-family: Arial, sans-serif; font-size: 10px; color: #999; text-align: center; font-style: italic; }
-  .print-bar { text-align: center; margin-bottom: 24px; }
-  .print-bar button { font-family: Arial, sans-serif; background: #155830; color: #fff; border: none; padding: 10px 22px; border-radius: 6px; font-size: 13px; cursor: pointer; }
-  @media print { .print-bar { display: none; } body { padding: 0; } }
-</style>
-</head>
-<body>
-  <div class="print-bar"><button onclick="window.print()">Print / Save as PDF</button></div>
-
-  <img class="logo" src="${window.location.origin}/logo-urbnfettch.png" alt="URBNFETTCH — a unit of Sanil Chemicals" />
-  <div class="tagline">ALL DIVISIONS</div>
-
-  <hr class="rule" />
-
-  <div class="doc-title">Stock List</div>
-  <div class="doc-sub">${filterLabel}</div>
-
-  <table class="meta">
-    <tr><td class="label">Scope</td><td class="value">All divisions + Shared</td></tr>
-    <tr><td class="label">Filter</td><td class="value">${filterLabel}</td></tr>
-    <tr><td class="label">Date</td><td class="value">${new Date().toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" })}</td></tr>
-  </table>
-
-  <div class="summary">
-    <div><div class="num">${totalItems}</div><div class="lbl">Item${totalItems !== 1 ? "s" : ""}</div></div>
-    <div><div class="num ${totalLow > 0 ? "alert" : ""}">${totalLow}</div><div class="lbl">At/Below Reorder</div></div>
-  </div>
-
-  ${sectionsHTML}
-
-  <div class="disclaimer">This is a system-generated report and does not require a signature.</div>
-
-  <div class="footer">
-    <span>Generated ${fmtDate(new Date().toISOString())}</span>
-    <span>System-generated report — URBNFETTCH ERP System</span>
-  </div>
-</body>
-</html>`;
-}
-
-// One-click printable report for a single item — current stock, its lot
-// breakdown (raw material) or batch breakdown (finished good) if it has
-// one, and the full movement history. The live item card only shows a
-// trimmed/no history view for a cleaner day-to-day read; this report is
-// where the complete audit trail lives on demand.
-function buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canViewCosting) {
-  const low = item.qty <= item.threshold;
-  const avg = canViewCosting ? avgCostOf(item) : 0;
-
-  const lotRows = (lotBreakdown || [])
-    .map((l) => {
-      const usedLines = l.usedByBatch.length > 0
-        ? l.usedByBatch.map((u) => `Batch ${u.batchNumber} — ${fmtQty(u.qty)}${item.unit}`).join("<br/>")
-        : "–";
-      return `
-        <tr>
-          <td>${l.label || `Lot ${l.lotNumber}`}</td>
-          <td>${fmtDate(l.date)}</td>
-          <td class="num">₹${l.price}/${item.unit}</td>
-          <td>${usedLines}</td>
-          <td class="num ${l.qty <= 0 ? "" : "pass"}">${fmtQty(l.qty)}${item.unit}${l.qty <= 0 ? " (fully used)" : ""}</td>
-        </tr>`;
-    })
-    .join("");
-
-  const batchRows = (itemBatches || [])
-    .map((b) => {
-      const soldLines = b.taggedSales.length > 0
-        ? b.taggedSales.map((s) => `${s.customerName}${s.type === "sample" ? " (sample)" : ""} — ${fmtQty(s.qty)}${s.unit}`).join("<br/>")
-        : "–";
-      return `
-        <tr>
-          <td>Batch ${b.batchNumber}${b.runs > 1 ? ` (${b.runs} runs)` : ""}</td>
-          <td>${b.date}</td>
-          <td class="num">${fmtQty(b.outputQty)}${b.outputUnit}</td>
-          <td>${soldLines}</td>
-          <td class="num">${fmtQty(b.remaining)}${b.outputUnit}</td>
-        </tr>`;
-    })
-    .join("");
-
-  const historyRows = (item.history || [])
-    .map((h) => `
-      <tr>
-        <td>${fmtDate(h.date)}</td>
-        <td>${h.note || h.type}</td>
-        <td class="num">${historyQtyPrefix(h)}${h.type === "edit" ? "—" : fmtQty(h.qty)}${item.unit}${h.negative ? " (negative)" : ""}</td>
-        <td class="num">${h.balance != null ? `${fmtQty(h.balance)}${item.unit}` : "–"}</td>
-        <td>${h.by || "–"}${canViewCosting && h.priceNote ? ` · ${h.priceNote}` : ""}</td>
-      </tr>`)
-    .join("");
-
-  return `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8" />
-<title>Item Report — ${item.name}</title>
-<style>
-  @page { margin: 24mm 18mm; }
-  * { box-sizing: border-box; }
-  body { font-family: Georgia, 'Times New Roman', serif; color: #1a1a1a; margin: 0; padding: 40px; }
-  .logo { height: 72px; display: block; margin-bottom: 10px; }
-  .tagline { font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; color: #155830; letter-spacing: 1.5px; margin-bottom: 14px; }
-  .doc-title { font-family: Arial, sans-serif; font-size: 15px; font-weight: 700; letter-spacing: 2px; text-align: center; margin: 24px 0 4px; text-transform: uppercase; color: #155830; }
-  .doc-sub { font-family: Arial, sans-serif; font-size: 13px; text-align: center; color: #555; margin-bottom: 28px; }
-  .rule { border: none; border-top: 2px solid #155830; margin: 0 0 20px; }
-  .section-title { font-family: Arial, sans-serif; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #155830; margin: 28px 0 10px; }
-  .meta { width: 100%; border-collapse: collapse; margin-bottom: 8px; font-family: Arial, sans-serif; font-size: 12px; }
-  .meta td { padding: 6px 0; }
-  .meta td.label { color: #888; width: 160px; text-transform: uppercase; letter-spacing: 0.5px; font-size: 10px; }
-  .meta td.value { font-weight: 600; color: #1a1a1a; }
-  table.results { width: 100%; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 11px; margin-bottom: 8px; }
-  table.results th { text-align: left; background: #F3F5F4; padding: 8px 10px; font-size: 9px; text-transform: uppercase; letter-spacing: 0.5px; color: #555; border-bottom: 2px solid #155830; }
-  table.results td { padding: 8px 10px; border-bottom: 1px solid #e5e5e5; vertical-align: top; }
-  table.results td.num { font-family: 'Courier New', monospace; }
-  table.results td.num.pass { color: #2E9E5B; }
-  .status { font-weight: 700; letter-spacing: 0.5px; font-size: 11px; }
-  .status.pass { color: #2E9E5B; }
-  .status.fail { color: #D1453B; }
-  .footer { margin-top: 40px; font-family: Arial, sans-serif; font-size: 10px; color: #999; display: flex; justify-content: space-between; border-top: 1px solid #eee; padding-top: 14px; }
-  .disclaimer { margin-top: 28px; font-family: Arial, sans-serif; font-size: 10px; color: #999; text-align: center; font-style: italic; }
-  .print-bar { text-align: center; margin-bottom: 24px; }
-  .print-bar button { font-family: Arial, sans-serif; background: #155830; color: #fff; border: none; padding: 10px 22px; border-radius: 6px; font-size: 13px; cursor: pointer; }
-  @media print { .print-bar { display: none; } body { padding: 0; } }
-</style>
-</head>
-<body>
-  <div class="print-bar"><button onclick="window.print()">Print / Save as PDF</button></div>
-
-  <img class="logo" src="${window.location.origin}/logo-urbnfettch.png" alt="URBNFETTCH — a unit of Sanil Chemicals" />
-  <div class="tagline">${brandLabel.toUpperCase()}</div>
-
-  <hr class="rule" />
-
-  <div class="doc-title">Item Report</div>
-  <div class="doc-sub">${item.name}</div>
-
-  <table class="meta">
-    <tr><td class="label">Category</td><td class="value">${item.category}</td></tr>
-    <tr><td class="label">Current Stock</td><td class="value">${fmtQty(item.qty)}${item.unit}${item.qty < 0 ? " (negative)" : ""}</td></tr>
-    <tr><td class="label">Reorder Point</td><td class="value">${item.threshold}${item.unit}</td></tr>
-    <tr><td class="label">Status</td><td class="value"><span class="status ${low ? "fail" : "pass"}">${low ? "LOW STOCK" : "OK"}</span></td></tr>
-    ${item.supplier?.name ? `<tr><td class="label">Supplier</td><td class="value">${item.supplier.name}${item.supplier.contact ? ` (${item.supplier.contact})` : ""}</td></tr>` : ""}
-    ${canViewCosting && avg > 0 ? `<tr><td class="label">Avg Cost</td><td class="value">₹${avg.toFixed(2)}/${item.unit}</td></tr>` : ""}
-    ${item.shared ? `<tr><td class="label">Shared</td><td class="value">Yes — stock pooled across all divisions</td></tr>` : ""}
-  </table>
-
-  ${lotRows ? `
-  <div class="section-title">Lot-wise Breakdown</div>
-  <table class="results">
-    <thead><tr><th>Lot</th><th>Date</th><th>Price</th><th>Used In</th><th>Remaining</th></tr></thead>
-    <tbody>${lotRows}</tbody>
-  </table>` : ""}
-
-  ${batchRows ? `
-  <div class="section-title">Production Batches</div>
-  <table class="results">
-    <thead><tr><th>Batch</th><th>Date</th><th>Produced</th><th>Sold / Sampled To</th><th>Remaining (est.)</th></tr></thead>
-    <tbody>${batchRows}</tbody>
-  </table>` : ""}
-
-  <div class="section-title">Movement History</div>
-  <table class="results">
-    <thead><tr><th>Date</th><th>Note</th><th>Qty</th><th>Balance</th><th>By</th></tr></thead>
-    <tbody>${historyRows || `<tr><td colspan="5" style="text-align:center;color:#999;padding:16px;">No movements yet.</td></tr>`}</tbody>
-  </table>
-
-  <div class="disclaimer">This is a system-generated report and does not require a signature.</div>
-
-  <div class="footer">
-    <span>Generated ${fmtDate(new Date().toISOString())}</span>
-    <span>System-generated report — URBNFETTCH ERP System</span>
-  </div>
-</body>
-</html>`;
-}
 
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
@@ -1722,10 +1265,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
 
           <button
             onClick={() => {
-              const win = window.open("", "_blank");
-              if (!win) return;
-              win.document.write(buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canViewCosting));
-              win.document.close();
+              openPrintable(buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canViewCosting));
             }}
             className="mt-3 flex items-center gap-1.5 text-xs text-zinc-500"
           >
@@ -2432,7 +1972,7 @@ function CostCalculator({ accent, rawMaterials, containers }) {
   );
 }
 
-function ProductionCard({ batch, accent, isBoss, canViewCosting, canEditProduction, tests, recipes, onDelete, onUpdateCosting, onEdit }) {
+function ProductionCard({ batch, accent, brandLabel, isBoss, canViewCosting, canEditProduction, tests, recipes, onDelete, onUpdateCosting, onEdit }) {
   const [open, setOpen] = useState(false);
   const [editingCosting, setEditingCosting] = useState(false);
   const [priceEdits, setPriceEdits] = useState({});
@@ -2573,7 +2113,13 @@ function ProductionCard({ batch, accent, isBoss, canViewCosting, canEditProducti
             <User size={9} /> Logged by {batch.by} · {fmtDate(batch.createdAt)}
             {batch.editedBy && ` · edited by ${batch.editedBy} · ${fmtDate(batch.editedAt)}`}
           </div>
-          <div className="mt-3 flex items-center gap-4">
+          <div className="mt-3 flex items-center gap-4 flex-wrap">
+            <button
+              onClick={() => openPrintable(buildBatchSheetHTML({ batch, brandLabel, canViewCosting, tests: tests || [] }))}
+              className="flex items-center gap-1.5 text-xs text-zinc-500"
+            >
+              <Download size={12} /> Batch sheet PDF
+            </button>
             {canEditProduction && (
               <button onClick={() => onEdit(batch)} className="flex items-center gap-1.5 text-xs text-zinc-500">
                 <Pencil size={12} /> Edit batch
@@ -3293,13 +2839,10 @@ function LabCard({ test, accent, brandLabel, isBoss, onDelete, onEdit }) {
   const [customerName, setCustomerName] = useState("");
   const [totalQty, setTotalQty] = useState("");
   const generateReport = () => {
-    const win = window.open("", "_blank");
-    if (!win) return;
-    win.document.write(buildLabReportHTML(test, brandLabel, {
+    openPrintable(buildLabReportHTML(test, brandLabel, {
       customerName: customerName.trim(),
       totalQty: totalQty.trim(),
     }));
-    win.document.close();
   };
   const overallColor = test.overallPass === true ? "#2E9E5B" : test.overallPass === false ? "#D1453B" : "#8A8F98";
   const overallLabel = test.overallPass === true ? "PASS" : test.overallPass === false ? "FAIL" : "LOGGED";
@@ -4229,10 +3772,7 @@ function StockListView({ brandsData, sharedItems, canViewCosting }) {
         </div>
         <button
           onClick={() => {
-            const win = window.open("", "_blank");
-            if (!win) return;
-            win.document.write(buildStockListReportHTML(sections.map((s) => ({ label: s.label, items: s.rows })), filter, canViewCosting));
-            win.document.close();
+            openPrintable(buildStockListReportHTML(sections.map((s) => ({ label: s.label, items: s.rows })), filter, canViewCosting));
           }}
           className="flex items-center gap-1 text-[11px] text-zinc-500 shrink-0"
         >
@@ -5206,11 +4746,8 @@ function AuthenticatedApp() {
 
   const printInvoice = (invoice) => {
     const party = books.customers.find((row) => row.id && row.id === invoice.customerId) || { name: invoice.customerName, address: "" };
-    const html = buildInvoiceHTML({ invoice, party, divisionLabel: meta.label });
-    const win = window.open("", "_blank");
-    if (!win) return;
-    win.document.write(html);
-    win.document.close();
+    const refs = (invoice.challanIds || []).map((id) => (books.challans.find((row) => row.id === id) || {}).number).filter(Boolean);
+    openPrintable(buildInvoiceHTML({ invoice, party, divisionLabel: meta.label, refs }));
   };
 
   const recordAudit = (action, docType, docId, before, after) => {
@@ -5656,10 +5193,7 @@ function AuthenticatedApp() {
             <button
               onClick={() => {
                 const filterLabel = filter === "All" ? "All Items" : filter === "Low stock" ? "Low Stock Items" : `${filter} Items`;
-                const win = window.open("", "_blank");
-                if (!win) return;
-                win.document.write(buildItemsReportHTML(visible, meta.label, filterLabel, canViewCosting));
-                win.document.close();
+                openPrintable(buildItemsReportHTML(visible, meta.label, filterLabel, canViewCosting));
               }}
               className="flex items-center gap-1 text-[11px] text-zinc-500"
             >
@@ -5808,6 +5342,7 @@ function AuthenticatedApp() {
                   key={batch.id}
                   batch={batch}
                   accent={meta.accent}
+                  brandLabel={meta.label}
                   isBoss={isBoss}
                   canViewCosting={canViewCosting}
                   canEditProduction={canEditProduction}
@@ -5950,9 +5485,9 @@ function AuthenticatedApp() {
         ) : tab === "reminders" ? (
           <RemindersScreen accent={meta.accent} customers={books.customers} sales={sales} orders={orders} invoices={books.invoices} vouchers={books.vouchers} notes={books.notes} />
         ) : tab === "books" && access.reports ? (
-          <BooksScreen accent={meta.accent} books={books} sales={sales} purchases={purchases} onSaveJournal={saveJournal} onSaveAccount={saveAccountHead} />
+          <BooksScreen accent={meta.accent} divisionLabel={meta.label} books={books} sales={sales} purchases={purchases} onSaveJournal={saveJournal} onSaveAccount={saveAccountHead} />
         ) : tab === "reports" && access.reports ? (
-          <ReportsScreen accent={meta.accent} books={books} sales={sales} purchases={purchases} items={combined} />
+          <ReportsScreen accent={meta.accent} divisionLabel={meta.label} books={books} sales={sales} purchases={purchases} items={combined} />
         ) : tab === "corrections" ? (
           <CorrectionsScreen accent={meta.accent} books={books} onCancel={cancelDocument} onEditGrn={editGrn} onEditVoucher={editVoucher} />
         ) : tab === "godowns" ? (
