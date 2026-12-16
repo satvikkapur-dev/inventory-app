@@ -1631,8 +1631,6 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
         </div>
         <input placeholder="Batch number" value={batchNumber} onChange={(e) => setBatchNumber(e.target.value)} className={inputCls} />
         <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} />
-        <input type="date" value={mfgDate} onChange={(e) => setMfgDate(e.target.value)} className={inputCls} title="Mfg date (optional)" />
-        <input type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} className={inputCls} title="Expiry (optional)" />
         <input placeholder="Machine number" value={machineNumber} onChange={(e) => setMachineNumber(e.target.value)} className={inputCls} />
         <div>
           <div className="flex gap-2">
