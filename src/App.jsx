@@ -14,6 +14,7 @@ import {
   computeLaborCost,
   editBatchStock,
   ensureFinishedGood,
+  finishedGoodPricing,
   flagQcAgainstRecipe,
   historyQtyPrefix,
   latestPurchasePrice,
@@ -25,6 +26,7 @@ import {
   scaleRecipe,
   stockIn,
   stockOut,
+  trialLotMaterialSummary,
 } from "./stock";
 import {
   BatchQcSummary,
@@ -63,7 +65,7 @@ import {
   Truck, Clock, ArrowDownCircle, ArrowUpCircle, RotateCcw, User, History as HistoryIcon,
   Shield, LogIn, Pencil, Factory, UploadCloud, Layers, ShoppingCart, LayoutDashboard, TrendingUp,
   FlaskConical, CheckCircle2, XCircle, Download, ClipboardList, CalendarClock,
-  Inbox, MinusCircle, MessageCircle, Send, Bot, Calculator, BookOpen, Receipt, GitMerge, FileText, Wallet,
+  Inbox, MinusCircle, MessageCircle, Send, Bot, Calculator, BookOpen, Receipt, GitMerge, FileText, Wallet, Save,
 } from "lucide-react";
 import {
   ResponsiveContainer, LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -1049,6 +1051,9 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
   };
 
   const avg = avgCostOf(item);
+  const fgPricing = isFinishedGood ? finishedGoodPricing(item, batches, sales) : null;
+  const fgCost = fgPricing?.production || null;
+  const fgSell = fgPricing?.selling || null;
 
   return (
     <div className="rounded-xl overflow-hidden" style={{ background: "#FFFFFF", border: `1px solid ${low ? "#D1453B55" : "#00000014"}` }}>
@@ -1064,12 +1069,26 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
             {item.category === "Packaging" && item.capacityKg > 0 && (
               <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full shrink-0" style={{ background: "#59A24918", color: LIGHT_GREEN }}>{item.capacityKg}kg/unit</span>
             )}
-            {canViewCosting && avg > 0 && (
+            {canViewCosting && !isFinishedGood && avg > 0 && (
               <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full shrink-0" style={{ background: "#15583014", color: DARK_GREEN }}>
                 ₹{avg.toFixed(2)}/{item.unit}{isRawWithLots ? ` · ${activeLotCount} lot${activeLotCount !== 1 ? "s" : ""}` : ""}
               </span>
             )}
           </div>
+          {canViewCosting && isFinishedGood && (fgCost || fgSell) && (
+            <div className="mt-1 flex flex-wrap gap-1">
+              {fgCost && (
+                <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full" style={{ background: "#15583014", color: DARK_GREEN }}>
+                  Cost ₹{fgCost.costPerUnit.toFixed(2)}/{item.unit}
+                </span>
+              )}
+              {fgSell && (
+                <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full" style={{ background: "#3E8E8618", color: "#3E8E86" }}>
+                  Sold ₹{fgSell.pricePerUnit.toFixed(2)}/{item.unit}
+                </span>
+              )}
+            </div>
+          )}
         </div>
         <span className="mono-font text-xs shrink-0" style={{ color: item.qty < 0 || low ? "#D1453B" : "#27292E" }}>
           {fmtQty(item.qty)}{item.unit}
@@ -1096,6 +1115,38 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
               <div className="flex items-center gap-1.5 text-zinc-800 font-medium"><Truck size={12} /> {item.supplier.name}</div>
               {item.supplier.contact && <div className="mt-0.5">{item.supplier.contact}</div>}
               {item.supplier.leadTime != null && <div className="mt-0.5 flex items-center gap-1"><Clock size={11} /> {item.supplier.leadTime} day lead time</div>}
+            </div>
+          )}
+
+          {canViewCosting && isFinishedGood && (fgCost || fgSell || (Number(item.costPerUnit) > 0)) && (
+            <div className="mt-3 rounded-lg px-3 py-2" style={{ background: "#F7F8F7" }}>
+              <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-1.5">Pricing</div>
+              <div className="space-y-1 text-xs text-zinc-600">
+                {fgCost && (
+                  <div className="flex justify-between items-baseline gap-2">
+                    <span className="min-w-0">
+                      {fgCost.source === "batch"
+                        ? `Latest production cost${fgCost.batchNumber ? ` · Batch ${fgCost.batchNumber}` : ""}`
+                        : "Manual cost"}
+                    </span>
+                    <span className="mono-font shrink-0">₹{fgCost.costPerUnit.toFixed(2)}/{item.unit}</span>
+                  </div>
+                )}
+                {fgSell && (
+                  <div className="flex justify-between items-baseline gap-2">
+                    <span className="min-w-0">
+                      Last selling price{fgSell.customerName ? ` · ${fgSell.customerName}` : ""}{fgSell.date ? ` · ${fgSell.date}` : ""}
+                    </span>
+                    <span className="mono-font shrink-0">₹{fgSell.pricePerUnit.toFixed(2)}/{item.unit}</span>
+                  </div>
+                )}
+                {Number(item.costPerUnit) > 0 && fgCost?.source === "batch" && (
+                  <div className="flex justify-between items-baseline gap-2 text-zinc-500">
+                    <span className="min-w-0">Manual cost on file</span>
+                    <span className="mono-font shrink-0">₹{Number(item.costPerUnit).toFixed(2)}/{item.unit}</span>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -1760,12 +1811,12 @@ function ProductionForm({ accent, name, rawMaterials, containers, finishedGoods,
   );
 }
 
-// A pure what-if calculator for trying a new formula's cost — same costing
+// A what-if calculator for trying a new formula's cost — same costing
 // math as a real production batch (material cost at current average lot
-// price, labor/overhead, packaging, GST), but it never touches stock,
-// lots, or logs anything. Nothing here is saved; closing or navigating
-// away loses the trial, by design.
-function CostCalculator({ accent, rawMaterials, containers }) {
+// price, labor/overhead, packaging), but it never touches stock or logs
+// a production batch. Saved trial lots keep the formula so it can be
+// reopened later.
+function CostCalculator({ accent, name, rawMaterials, containers, savedLots = [], onSaveLots }) {
   const [outputQty, setOutputQty] = useState("");
   const [outputTouched, setOutputTouched] = useState(false);
   const [outputUnit, setOutputUnit] = useState("kg");
@@ -1773,6 +1824,10 @@ function CostCalculator({ accent, rawMaterials, containers }) {
   const [overheadMode, setOverheadMode] = useState("percent");
   const [overheadValue, setOverheadValue] = useState(String(DEFAULT_OVERHEAD_PERCENT));
   const [rows, setRows] = useState([{ id: uid(), itemId: "", qty: "" }]);
+  const [loadedLotId, setLoadedLotId] = useState(null);
+  const [lotName, setLotName] = useState("");
+  const [lotNotes, setLotNotes] = useState("");
+  const [saveError, setSaveError] = useState("");
 
   const addRow = () => setRows([...rows, { id: uid(), itemId: "", qty: "" }]);
   const removeRow = (id) => setRows(rows.filter((r) => r.id !== id));
@@ -1786,6 +1841,10 @@ function CostCalculator({ accent, rawMaterials, containers }) {
     setOverheadMode("percent");
     setOverheadValue(String(DEFAULT_OVERHEAD_PERCENT));
     setRows([{ id: uid(), itemId: "", qty: "" }]);
+    setLoadedLotId(null);
+    setLotName("");
+    setLotNotes("");
+    setSaveError("");
   };
 
   const materialsTotal = round2(rows.reduce((s, r) => s + (Number(r.qty) || 0), 0));
@@ -1821,12 +1880,104 @@ function CostCalculator({ accent, rawMaterials, containers }) {
   const gstAmount = round2(totalCost * GST_RATE);
   const costPerUnitWithGst = outputQtyNum > 0 ? (totalCost + gstAmount) / outputQtyNum : 0;
 
+  const loadLot = (lot) => {
+    setOutputQty(lot.outputQty != null ? String(lot.outputQty) : "");
+    setOutputTouched(true);
+    setOutputUnit(lot.outputUnit || "kg");
+    setContainerId(lot.containerId || "");
+    setOverheadMode(lot.overheadMode || "percent");
+    setOverheadValue(lot.overheadValue != null ? String(lot.overheadValue) : String(DEFAULT_OVERHEAD_PERCENT));
+    const nextRows = (lot.rows || []).map((row) => ({
+      id: uid(),
+      itemId: row.itemId || "",
+      qty: row.qty != null ? String(row.qty) : "",
+    }));
+    setRows(nextRows.length > 0 ? nextRows : [{ id: uid(), itemId: "", qty: "" }]);
+    setLoadedLotId(lot.id);
+    setLotName(lot.name || "");
+    setLotNotes(lot.notes || "");
+    setSaveError("");
+  };
+
+  const snapshotLot = (id, existing) => {
+    const now = new Date().toISOString();
+    return {
+      id,
+      name: lotName.trim(),
+      notes: lotNotes.trim(),
+      outputQty: outputQtyNum,
+      outputUnit,
+      containerId: containerId || "",
+      containerName: selectedContainer ? selectedContainer.name : "",
+      overheadMode,
+      overheadValue: Number(overheadValue) || 0,
+      rows: rows
+        .filter((row) => row.itemId && Number(row.qty) > 0)
+        .map((row) => {
+          const item = rawMaterials.find((m) => m.id === row.itemId);
+          return {
+            itemId: row.itemId,
+            itemName: item ? item.name : "",
+            qty: Number(row.qty) || 0,
+            unit: item ? item.unit : "",
+          };
+        }),
+      materialLines: materialLines.map((line) => ({
+        name: line.name,
+        qty: line.qty,
+        unit: line.unit,
+        unitCost: line.unitCost,
+        cost: line.cost,
+      })),
+      materialCost,
+      laborCost,
+      canCost,
+      totalCost,
+      costPerUnit,
+      createdAt: existing?.createdAt || now,
+      createdBy: existing?.createdBy || name,
+      updatedAt: now,
+      updatedBy: name,
+    };
+  };
+
+  const persistLots = (next) => {
+    if (onSaveLots) onSaveLots(next);
+  };
+
+  const saveLot = (asNew) => {
+    if (!lotName.trim()) {
+      setSaveError("Give this trial lot a name.");
+      return;
+    }
+    if (!(outputQtyNum > 0) || materialLines.length === 0 || !(costPerUnit > 0)) {
+      setSaveError("Add materials and an output quantity so the trial has a cost.");
+      return;
+    }
+    const updating = !asNew && loadedLotId && savedLots.some((lot) => lot.id === loadedLotId);
+    const existing = updating ? savedLots.find((lot) => lot.id === loadedLotId) : null;
+    const id = updating ? loadedLotId : uid();
+    const nextLot = snapshotLot(id, existing);
+    const next = updating
+      ? savedLots.map((lot) => (lot.id === id ? nextLot : lot))
+      : [nextLot, ...savedLots];
+    persistLots(next);
+    setLoadedLotId(id);
+    setSaveError("");
+  };
+
+  const deleteLot = (lot) => {
+    if (!window.confirm(`Delete saved trial lot "${lot.name}"?`)) return;
+    persistLots(savedLots.filter((row) => row.id !== lot.id));
+    if (loadedLotId === lot.id) setLoadedLotId(null);
+  };
+
   return (
     <div className="space-y-3">
       <div className="rounded-xl p-3 flex items-start gap-2" style={{ background: "#3E8E8614", border: "1px solid #3E8E8630" }}>
         <Calculator size={14} style={{ color: "#3E8E86" }} className="shrink-0 mt-0.5" />
         <p className="text-xs text-zinc-600">
-          Trial only — this doesn't deduct stock, create a batch, or log anything. Try a formula, see the cost, and nothing changes unless you log it for real in Production.
+          Trial only — this doesn't deduct stock or create a production batch. Save a trial lot if you want to reopen the formula later.
         </p>
       </div>
 
@@ -1964,6 +2115,66 @@ function CostCalculator({ accent, rawMaterials, containers }) {
             <div className="text-base font-bold text-zinc-700">₹{costPerUnitWithGst.toFixed(2)}</div>
             <div className="text-[10px] text-zinc-500">Cost / {outputUnit} incl. GST (18%)</div>
           </div>
+        </div>
+      </div>
+
+      <div className="rounded-xl p-4" style={{ background: "#FFFFFF", border: "1px solid #00000014" }}>
+        <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-2">Save trial costing lot</div>
+        {loadedLotId && (
+          <p className="text-[11px] text-zinc-500 mb-2">Reopened a saved lot. Update it, or save the tweaks as a new lot.</p>
+        )}
+        <div className="space-y-2">
+          <input placeholder="Lot name" value={lotName} onChange={(e) => { setLotName(e.target.value); setSaveError(""); }} className={inputCls} />
+          <textarea placeholder="Notes (optional)" value={lotNotes} onChange={(e) => setLotNotes(e.target.value)} rows={2} className={inputCls} />
+        </div>
+        {saveError && <p className="text-[11px] mt-2" style={{ color: "#D1453B" }}>{saveError}</p>}
+        <div className="mt-3 flex flex-col sm:flex-row gap-2">
+          {loadedLotId ? (
+            <>
+              <button onClick={() => saveLot(false)} className="flex-1 rounded-lg py-2 text-sm font-semibold flex items-center justify-center gap-1.5" style={{ background: accent, color: "#ffffff" }}>
+                <Save size={14} /> Update saved lot
+              </button>
+              <button onClick={() => saveLot(true)} className="flex-1 rounded-lg py-2 text-sm font-medium" style={{ background: "#ffffff", color: accent, border: `1px solid ${accent}` }}>
+                Save as new
+              </button>
+            </>
+          ) : (
+            <button onClick={() => saveLot(true)} className="w-full rounded-lg py-2 text-sm font-semibold flex items-center justify-center gap-1.5" style={{ background: accent, color: "#ffffff" }}>
+              <Save size={14} /> Save trial costing lot
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="rounded-xl p-4" style={{ background: "#FFFFFF", border: "1px solid #00000014" }}>
+        <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-2">Saved trial costing lots</div>
+        {savedLots.length === 0 && (
+          <p className="text-xs text-zinc-400">No saved trial lots yet.</p>
+        )}
+        <div className="space-y-2">
+          {savedLots.map((lot) => (
+            <div key={lot.id} className="rounded-lg px-3 py-2" style={{ background: loadedLotId === lot.id ? `${accent}10` : "#F7F8F7" }}>
+              <div className="flex justify-between items-start gap-2">
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-zinc-900 truncate">{lot.name}</div>
+                  <div className="text-[11px] text-zinc-500 mt-0.5">
+                    {lot.updatedAt || lot.createdAt ? fmtDate(lot.updatedAt || lot.createdAt) : ""}
+                    {lot.outputQty ? ` · ${fmtQty(lot.outputQty)}${lot.outputUnit || "kg"}` : ""}
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className="text-sm font-semibold" style={{ color: accent }}>₹{Number(lot.costPerUnit || 0).toFixed(2)}</div>
+                  <div className="text-[10px] text-zinc-500">/{lot.outputUnit || "kg"}</div>
+                </div>
+              </div>
+              <div className="text-[11px] text-zinc-500 mt-1 truncate">{trialLotMaterialSummary(lot)}</div>
+              {lot.notes && <div className="text-[11px] text-zinc-500 mt-1">{lot.notes}</div>}
+              <div className="mt-2 flex items-center gap-3">
+                <button onClick={() => loadLot(lot)} className="text-xs font-medium" style={{ color: accent }}>Load</button>
+                <button onClick={() => deleteLot(lot)} className="text-xs text-zinc-400">Delete</button>
+              </div>
+            </div>
+          ))}
         </div>
       </div>
     </div>
@@ -4019,6 +4230,7 @@ function AuthenticatedApp() {
   const books = booksByBrand[brand].books;
   const saveBooks = booksByBrand[brand].save;
   const { rows: auditEntries, save: saveAudit } = useBrandDoc("audit", brand, "entries");
+  const { rows: trialLots, save: saveTrialLots } = useBrandDoc("trialCosting", brand, "lots");
   const mastersByBrand = {
     urbnfettch: { recipes: urbnfettchRecipes, suppliers: urbnfettchSuppliers, purchases: urbnfettchPurchases },
     homecare: { recipes: homecareRecipes, suppliers: homecareSuppliers, purchases: homecarePurchases },
@@ -4979,6 +5191,7 @@ function AuthenticatedApp() {
           purchases: (await readDoc("purchases", b))?.purchases || [],
           books: (await readDoc("books", b)) || {},
           audit: (await readDoc("audit", b))?.entries || [],
+          trialCostingLots: (await readDoc("trialCosting", b))?.lots || [],
         };
       }
       const backup = {
@@ -5396,7 +5609,15 @@ function AuthenticatedApp() {
               ))}
             </div>
             {costView === "trial" ? (
-              <CostCalculator accent={meta.accent} rawMaterials={rawMaterials} containers={containers} />
+              <CostCalculator
+                key={brand}
+                accent={meta.accent}
+                name={session.name}
+                rawMaterials={rawMaterials}
+                containers={containers}
+                savedLots={trialLots}
+                onSaveLots={saveTrialLots}
+              />
             ) : (
               <CostingDashboard accent={meta.accent} items={combined} batches={batches} purchases={purchases} />
             )}

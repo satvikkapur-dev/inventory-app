@@ -9,8 +9,11 @@ import {
   collapseEditHistory,
   consumeMaterial,
   editBatchStock,
+  finishedGoodPricing,
   flagQcAgainstRecipe,
   ingredientPercents,
+  lastFinishedGoodSellingPrice,
+  latestFinishedGoodProductionCost,
   latestPurchasePrice,
   patchSharedItems,
   previewItemMerge,
@@ -20,6 +23,7 @@ import {
   scaleRecipe,
   stockIn,
   testsForBatch,
+  trialLotMaterialSummary,
 } from "./stock.js";
 
 function raw(partial) {
@@ -636,4 +640,52 @@ test("logging a batch stores output on the chosen finished-good id", () => {
   assert.equal(created.category, "Finished good");
   assert.equal(created.qty, 10);
   assert.equal(applied.finalBatch.productName, "AT40");
+});
+
+test("finished good production cost uses the latest costed batch, then manual cost", () => {
+  const item = { id: "fg", name: "AT30", category: "Finished good", unit: "kg", costPerUnit: 12 };
+  const batches = [
+    { id: "old", productId: "fg", productName: "AT30", date: "2026-01-01", createdAt: "2026-01-01T10:00:00.000Z", outputQty: 10, costing: { costPerKg: 40 } },
+    { id: "zero", productName: "AT30", date: "2026-03-01", createdAt: "2026-03-01T10:00:00.000Z", outputQty: 10, costing: { costPerKg: 0, totalCost: 0 } },
+    { id: "new", productName: "AT30", date: "2026-02-01", createdAt: "2026-02-01T10:00:00.000Z", outputQty: 8, costing: { totalCost: 400, materialCost: 300, laborCost: 100 } },
+    { id: "other", productName: "Other", date: "2026-04-01", createdAt: "2026-04-01T10:00:00.000Z", outputQty: 5, costing: { costPerKg: 99 } },
+  ];
+  const latest = latestFinishedGoodProductionCost(item, batches);
+  assert.equal(latest.source, "batch");
+  assert.equal(latest.batchId, "new");
+  assert.equal(latest.costPerUnit, 50);
+
+  const fallback = latestFinishedGoodProductionCost(item, [{ productName: "AT30", outputQty: 10, costing: { costPerKg: 0 } }]);
+  assert.equal(fallback.source, "manual");
+  assert.equal(fallback.costPerUnit, 12);
+
+  const empty = latestFinishedGoodProductionCost({ ...item, costPerUnit: 0 }, []);
+  assert.equal(empty, null);
+});
+
+test("last selling price skips samples and unpaid zero-price rows", () => {
+  const item = { id: "fg", name: "AT30", unit: "kg" };
+  const sales = [
+    { id: "s1", productId: "fg", productName: "AT30", pricePerUnit: 80, qty: 2, date: "2026-01-10", createdAt: "2026-01-10T10:00:00.000Z", customerName: "A" },
+    { id: "sample", type: "sample", productName: "AT30", pricePerUnit: 0, qty: 0.5, date: "2026-03-01", createdAt: "2026-03-01T10:00:00.000Z" },
+    { id: "zero", productName: "AT30", pricePerUnit: 0, qty: 1, date: "2026-03-02", createdAt: "2026-03-02T10:00:00.000Z" },
+    { id: "s2", productName: "AT30", pricePerUnit: 95, qty: 4, date: "2026-02-20", createdAt: "2026-02-20T10:00:00.000Z", customerName: "B" },
+    { id: "other", productName: "Other", pricePerUnit: 200, qty: 1, date: "2026-04-01", createdAt: "2026-04-01T10:00:00.000Z" },
+  ];
+  const last = lastFinishedGoodSellingPrice(item, sales);
+  assert.equal(last.saleId, "s2");
+  assert.equal(last.pricePerUnit, 95);
+  assert.equal(last.customerName, "B");
+
+  const pricing = finishedGoodPricing(item, [], sales);
+  assert.equal(pricing.production, null);
+  assert.equal(pricing.selling.pricePerUnit, 95);
+});
+
+test("trial lot material summary stays short", () => {
+  assert.equal(trialLotMaterialSummary({ materialLines: [{ name: "Slurry" }, { name: "Oil" }] }), "Slurry, Oil");
+  assert.equal(
+    trialLotMaterialSummary({ rows: [{ itemName: "A" }, { itemName: "B" }, { itemName: "C" }, { itemName: "D" }] }),
+    "A, B, C +1"
+  );
 });
