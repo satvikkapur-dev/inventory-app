@@ -2306,3 +2306,103 @@ export function previewItemMerge(input) {
     referenceDetails: applied.referenceDetails,
   };
 }
+
+function recordTime(record) {
+  const stamp = record && (record.createdAt || record.date);
+  const t = stamp ? new Date(stamp).getTime() : 0;
+  return Number.isNaN(t) ? 0 : t;
+}
+
+function matchesFinishedGood(item, record) {
+  if (!item || !record) return false;
+  if (record.productId && item.id && record.productId === item.id) return true;
+  return normName(record.productName) === normName(item.name);
+}
+
+export function batchCostPerUnit(batch) {
+  if (!batch) return 0;
+  const costing = batch.costing || {};
+  const stored = Number(costing.costPerKg);
+  if (stored > 0) return stored;
+  const total = Number(costing.totalCost) || (
+    (Number(costing.materialCost) || 0) + (Number(costing.laborCost) || 0) + (Number(costing.canCost) || 0)
+  );
+  const outputQty = Number(batch.outputQty) || 0;
+  return outputQty > 0 && total > 0 ? total / outputQty : 0;
+}
+
+// Latest production cost for a finished good. Prefer the newest batch that
+// actually has a cost; fall back to a manually entered item.costPerUnit.
+export function latestFinishedGoodProductionCost(item, batches) {
+  if (!item) return null;
+  const matching = (batches || [])
+    .filter((batch) => matchesFinishedGood(item, batch))
+    .slice()
+    .sort((a, b) => recordTime(b) - recordTime(a));
+  for (const batch of matching) {
+    const costPerUnit = batchCostPerUnit(batch);
+    if (costPerUnit > 0) {
+      return {
+        costPerUnit,
+        source: "batch",
+        batchId: batch.id || null,
+        batchNumber: batch.batchNumber || "",
+        date: batch.date || batch.createdAt || "",
+        outputUnit: batch.outputUnit || item.unit || "kg",
+      };
+    }
+  }
+  const manual = Number(item.costPerUnit) || 0;
+  if (manual > 0) {
+    return {
+      costPerUnit: manual,
+      source: "manual",
+      batchId: null,
+      batchNumber: "",
+      date: "",
+      outputUnit: item.unit || "kg",
+    };
+  }
+  return null;
+}
+
+// Last charged selling price from a real (non-sample) sale. Samples and
+// zero-price rows are skipped so the card shows a usable ₹/unit.
+export function lastFinishedGoodSellingPrice(item, sales) {
+  if (!item) return null;
+  const matching = (sales || [])
+    .filter((sale) => {
+      if (!sale || sale.type === "sample" || sale.cancelled) return false;
+      if (!(Number(sale.pricePerUnit) > 0)) return false;
+      return matchesFinishedGood(item, sale);
+    })
+    .slice()
+    .sort((a, b) => recordTime(b) - recordTime(a));
+  const sale = matching[0];
+  if (!sale) return null;
+  return {
+    pricePerUnit: Number(sale.pricePerUnit),
+    saleId: sale.id || null,
+    customerName: sale.customerName || "",
+    date: sale.date || sale.createdAt || "",
+    unit: sale.unit || item.unit || "kg",
+    qty: Number(sale.qty) || 0,
+  };
+}
+
+export function finishedGoodPricing(item, batches, sales) {
+  return {
+    production: latestFinishedGoodProductionCost(item, batches),
+    selling: lastFinishedGoodSellingPrice(item, sales),
+  };
+}
+
+export function trialLotMaterialSummary(lot) {
+  const lines = (lot && (lot.materialLines || lot.rows)) || [];
+  const names = lines
+    .map((line) => (line.name || line.itemName || "").trim())
+    .filter(Boolean);
+  if (names.length === 0) return "No materials";
+  if (names.length <= 3) return names.join(", ");
+  return `${names.slice(0, 3).join(", ")} +${names.length - 3}`;
+}
