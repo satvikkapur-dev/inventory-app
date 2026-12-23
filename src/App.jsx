@@ -5276,19 +5276,6 @@ function AuthenticatedApp() {
     saveOrders(orders.filter((o) => o.id !== id));
   };
 
-  useEffect(() => {
-    if (!canBackupData || !session) return;
-    const key = "urbnfettch-auto-backup-date";
-    const today = todayStr();
-    try {
-      if (localStorage.getItem(key) === today) return;
-      localStorage.setItem(key, today);
-    } catch {
-      return;
-    }
-    downloadBackup();
-  }, [canBackupData, session]);
-
   if (!session) return <PinGate onLogin={handleLogin} />;
 
   return (
