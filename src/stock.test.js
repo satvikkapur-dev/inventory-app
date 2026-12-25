@@ -6,6 +6,7 @@ import {
   applyFinishedGoodDelta,
   applyItemMerge,
   applyPurchase,
+  canSeeItemRate,
   collapseEditHistory,
   consumeMaterial,
   editBatchStock,
@@ -16,12 +17,14 @@ import {
   latestFinishedGoodProductionCost,
   latestPurchasePrice,
   patchSharedItems,
+  priceVisibility,
   previewItemMerge,
   purchaseRateChange,
   restoreLotsExact,
   reverseBatchStock,
   scaleRecipe,
   stockIn,
+  stockOut,
   testsForBatch,
   trialLotMaterialSummary,
 } from "./stock.js";
@@ -59,6 +62,28 @@ function batch(partial) {
   };
 }
 
+test("item price visibility is split from manufacturing costing", () => {
+  const angad = { canViewCosting: false, canEnterPrice: true };
+  const vijay = { canViewCosting: false, canEnterPrice: false };
+  const costing = { canViewCosting: true };
+  const rawItem = raw();
+  const can = { id: "can", name: "Can", category: "Packaging", qty: 6, unit: "units", costPerUnit: 50 };
+  const fg = { id: "fg", name: "AT30", category: "Finished good", qty: 10, unit: "kg", costPerUnit: 80 };
+
+  assert.deepEqual(priceVisibility(angad), { canViewCosting: false, canEnterPrice: true, canSeeItemPrices: true });
+  assert.deepEqual(priceVisibility(vijay), { canViewCosting: false, canEnterPrice: false, canSeeItemPrices: false });
+  assert.equal(priceVisibility(costing).canSeeItemPrices, true);
+  assert.equal(priceVisibility(true).canViewCosting, true);
+
+  assert.equal(canSeeItemRate(rawItem, angad), true);
+  assert.equal(canSeeItemRate(can, angad), true);
+  assert.equal(canSeeItemRate(fg, angad), false);
+  assert.equal(canSeeItemRate(rawItem, vijay), false);
+  assert.equal(canSeeItemRate(fg, vijay), false);
+  assert.equal(canSeeItemRate(fg, costing), true);
+  assert.equal(canSeeItemRate(rawItem, costing), true);
+});
+
 test("stock-in with no price does not merge into the last lot", () => {
   const item = raw();
   const result = addStockInLot(item, 5, "");
@@ -92,6 +117,19 @@ test("priced stock-in opens a new lot and a user without price rights reuses las
   const blocked = stockIn(raw(), 5, "", { canEnterPrice: true });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.reason, "price");
+});
+
+test("stock movements keep purchase-rate notes even when the actor cannot view costing", () => {
+  const priced = stockIn(raw(), 5, 9, { canEnterPrice: true, canViewCosting: false, by: "Angad" });
+  assert.equal(priced.ok, true);
+  assert.equal(priced.item.history[0].priceNote, "₹9/kg (new lot)");
+
+  const reused = stockIn(raw({ lastPurchase: { price: 4, date: "2020-01-01T00:00:00.000Z" } }), 5, "", { canEnterPrice: false, by: "Vijay" });
+  assert.equal(reused.ok, true);
+  assert.equal(reused.item.history[0].priceNote, "₹4/kg (last purchase rate)");
+
+  const out = stockOut(raw(), 5, { by: "Angad", canViewCosting: false });
+  assert.match(out.history[0].priceNote, /₹10\.00\/kg \(FIFO\)/);
 });
 
 test("latest rate ignores reversal history and reversal-restore lots", () => {

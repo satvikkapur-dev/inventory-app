@@ -207,6 +207,8 @@ test("expiry, period lock, roles, reminders and the daily summary", () => {
   assert.equal(moduleAccess({ role: "lab" }).books, false);
   assert.equal(moduleAccess({ role: "staff", canViewCosting: false, canEnterPrice: false }).reports, false);
   assert.equal(moduleAccess({ role: "staff", canEnterPrice: true }).purchases, true);
+  assert.equal(moduleAccess({ role: "staff", canEnterPrice: true, canViewCosting: false }).reports, false);
+  assert.equal(moduleAccess({ role: "staff", canViewCosting: true }).reports, true);
   assert.equal(moduleAccess(null).stock, false);
 
   const reminders = paymentReminders({

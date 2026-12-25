@@ -8,7 +8,7 @@ import {
   notesBlock, signatureBlock, statusBadge, summaryBoxes, sectionTitle, systemNote, kvTable,
 } from "./printdoc.js";
 import { amountInWords, linesTotal } from "./books.js";
-import { avgCostOf, historyQtyPrefix, round2 } from "./stock.js";
+import { avgCostOf, canSeeItemRate, historyQtyPrefix, priceVisibility, round2 } from "./stock.js";
 
 const DEFAULT_OVERHEAD_PERCENT = 15;
 
@@ -246,25 +246,30 @@ export function buildLabReportHTML(test, brandLabel, extras = {}, opts = {}) {
 }
 
 // ── Stock reports ──────────────────────────────────────────────────────────
-function stockColumns(canViewCosting) {
+function stockColumns(vis) {
   const cols = [
     { label: "#", align: "c", width: "4%" }, { label: "Item" }, { label: "Category" }, { label: "In stock", align: "r" },
     { label: "Reorder at", align: "r" }, { label: "Status", align: "c", html: true }, { label: "Supplier" },
   ];
-  if (canViewCosting) cols.push({ label: "Avg cost (₹)", align: "r" }, { label: "Value (₹)", align: "r" });
+  if (vis.canSeeItemPrices) cols.push({ label: "Avg rate (₹)", align: "r" });
+  if (vis.canViewCosting) cols.push({ label: "Value (₹)", align: "r" });
   return cols;
 }
 
-function stockRow(item, i, canViewCosting) {
+function stockRow(item, i, vis) {
   const low = item.qty <= item.threshold;
   const unit = item.unit || "";
   const row = [
     i + 1, item.name, item.category, qty(item.qty) + " " + unit, qty(item.threshold) + " " + unit,
     low ? '<span class="bad">LOW</span>' : '<span class="ok">OK</span>', (item.supplier && item.supplier.name) || "—",
   ];
-  if (canViewCosting) {
+  if (vis.canSeeItemPrices) {
+    const avg = canSeeItemRate(item, vis) ? avgCostOf(item) : 0;
+    row.push(avg > 0 ? inr(avg, { symbol: false }) + "/" + unit : "—");
+  }
+  if (vis.canViewCosting) {
     const avg = avgCostOf(item);
-    row.push(avg > 0 ? inr(avg, { symbol: false }) + "/" + unit : "—", avg > 0 && item.qty > 0 ? inr(avg * item.qty, { symbol: false }) : "—");
+    row.push(avg > 0 && item.qty > 0 ? inr(avg * item.qty, { symbol: false }) : "—");
   }
   return row;
 }
@@ -273,30 +278,32 @@ function stockValueTotal(items) {
   return round2(items.reduce((s, i) => s + (i.qty > 0 ? avgCostOf(i) * i.qty : 0), 0));
 }
 
-export function buildItemsReportHTML(items, brandLabel, filterLabel, canViewCosting, opts = {}) {
+export function buildItemsReportHTML(items, brandLabel, filterLabel, visibility, opts = {}) {
+  const vis = priceVisibility(visibility);
   const lowCount = items.filter((i) => i.qty <= i.threshold).length;
-  const columns = stockColumns(canViewCosting);
-  const foot = canViewCosting ? ["", "Total stock value", "", "", "", "", "", "", inr(stockValueTotal(items), { symbol: false })] : null;
+  const columns = stockColumns(vis);
+  const foot = vis.canViewCosting ? ["", "Total stock value", "", "", "", "", "", "", inr(stockValueTotal(items), { symbol: false })] : null;
   const boxes = [{ label: "Items", value: String(items.length) }, { label: "At / below reorder", value: String(lowCount), alert: lowCount > 0 }];
-  if (canViewCosting) boxes.push({ label: "Stock value", value: inr(stockValueTotal(items)) });
+  if (vis.canViewCosting) boxes.push({ label: "Stock value", value: inr(stockValueTotal(items)) });
   const body = [
     infoBand({ leftCaption: "Division", partyName: brandLabel, partyLines: ["View: " + filterLabel], rightCaption: "Report", rightPairs: [["As on", istStamp(opts.now || new Date())], ["Items", String(items.length)]] }),
     summaryBoxes(boxes),
-    gridTable({ columns, rows: items.map((it, i) => stockRow(it, i, canViewCosting)), foot, empty: "No items in this view." }),
+    gridTable({ columns, rows: items.map((it, i) => stockRow(it, i, vis)), foot, empty: "No items in this view." }),
     systemNote(),
   ].join("");
-  return renderDocument({ title: "Inventory Report", subtitle: brandLabel + " · " + filterLabel, docLabel: "Inventory " + brandLabel + " " + filterLabel, body, now: opts.now, logoUrl: opts.logoUrl, landscape: !!canViewCosting });
+  return renderDocument({ title: "Inventory Report", subtitle: brandLabel + " · " + filterLabel, docLabel: "Inventory " + brandLabel + " " + filterLabel, body, now: opts.now, logoUrl: opts.logoUrl, landscape: !!vis.canSeeItemPrices });
 }
 
-export function buildStockListReportHTML(sections, filterLabel, canViewCosting, opts = {}) {
+export function buildStockListReportHTML(sections, filterLabel, visibility, opts = {}) {
+  const vis = priceVisibility(visibility);
   const all = sections.flatMap((s) => s.items);
   const totalLow = all.filter((i) => i.qty <= i.threshold).length;
   const boxes = [{ label: "Items", value: String(all.length) }, { label: "At / below reorder", value: String(totalLow), alert: totalLow > 0 }];
-  if (canViewCosting) boxes.push({ label: "Stock value", value: inr(stockValueTotal(all)) });
+  if (vis.canViewCosting) boxes.push({ label: "Stock value", value: inr(stockValueTotal(all)) });
   const sectionsHtml = sections.map((s) => sectionTitle(s.label, s.items.length + " item" + (s.items.length !== 1 ? "s" : "")) + gridTable({
-    columns: stockColumns(canViewCosting),
-    rows: s.items.map((it, i) => stockRow(it, i, canViewCosting)),
-    foot: canViewCosting && s.items.length ? ["", "Section value", "", "", "", "", "", "", inr(stockValueTotal(s.items), { symbol: false })] : null,
+    columns: stockColumns(vis),
+    rows: s.items.map((it, i) => stockRow(it, i, vis)),
+    foot: vis.canViewCosting && s.items.length ? ["", "Section value", "", "", "", "", "", "", inr(stockValueTotal(s.items), { symbol: false })] : null,
     empty: "No items in this section for this filter.",
   })).join("");
   const body = [
@@ -305,18 +312,20 @@ export function buildStockListReportHTML(sections, filterLabel, canViewCosting, 
     sectionsHtml,
     systemNote(),
   ].join("");
-  return renderDocument({ title: "Stock List", subtitle: "All divisions · " + filterLabel, docLabel: "Stock list " + filterLabel, body, now: opts.now, logoUrl: opts.logoUrl, landscape: !!canViewCosting });
+  return renderDocument({ title: "Stock List", subtitle: "All divisions · " + filterLabel, docLabel: "Stock list " + filterLabel, body, now: opts.now, logoUrl: opts.logoUrl, landscape: !!vis.canSeeItemPrices });
 }
 
-export function buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canViewCosting, opts = {}) {
+export function buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, visibility, opts = {}) {
+  const vis = priceVisibility(visibility);
   const unit = item.unit || "";
   const low = item.qty <= item.threshold;
-  const avg = canViewCosting ? avgCostOf(item) : 0;
+  const showRate = canSeeItemRate(item, vis);
+  const avg = showRate ? avgCostOf(item) : 0;
   const isoDay = (v) => (v ? docDate(String(v).slice(0, 10)) : "—");
   const lots = (lotBreakdown || []).map((l) => [
     l.label || "Lot " + l.lotNumber,
     isoDay(l.date),
-    canViewCosting ? inr(l.price, { symbol: false }) + "/" + unit : "—",
+    vis.canSeeItemPrices ? inr(l.price, { symbol: false }) + "/" + unit : "—",
     l.usedByBatch && l.usedByBatch.length ? l.usedByBatch.map((u) => esc("Batch " + u.batchNumber + " — " + qty(u.qty) + " " + unit)).join("<br/>") : "—",
     l.qty <= 0 ? '<span class="muted">Fully used</span>' : esc(qty(l.qty) + " " + unit),
   ]);
@@ -332,7 +341,7 @@ export function buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel,
     h.note || h.type || "",
     historyQtyPrefix(h) + (h.type === "edit" ? "—" : qty(h.qty) + " " + unit) + (h.negative ? " (negative)" : ""),
     h.balance != null ? qty(h.balance) + " " + unit : "—",
-    (h.by || "—") + (canViewCosting && h.priceNote ? " · " + h.priceNote : ""),
+    (h.by || "—") + (vis.canSeeItemPrices && h.priceNote ? " · " + h.priceNote : ""),
   ]);
   const body = [
     infoBand({
@@ -344,8 +353,8 @@ export function buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel,
         ["In stock", qty(item.qty) + " " + unit + (item.qty < 0 ? " (negative)" : "")],
         ["Reorder at", qty(item.threshold) + " " + unit],
         ["Status", low ? '<span class="bad">LOW STOCK</span>' : '<span class="ok">OK</span>', true],
-        canViewCosting && avg > 0 ? ["Avg cost", inr(avg) + "/" + unit] : null,
-        canViewCosting && avg > 0 && item.qty > 0 ? ["Stock value", inr(avg * item.qty)] : null,
+        showRate && avg > 0 ? ["Avg rate", inr(avg) + "/" + unit] : null,
+        vis.canViewCosting && avgCostOf(item) > 0 && item.qty > 0 ? ["Stock value", inr(avgCostOf(item) * item.qty)] : null,
         ["Division", brandLabel],
       ].filter(Boolean),
     }),
