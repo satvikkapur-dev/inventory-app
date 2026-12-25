@@ -10,6 +10,7 @@ import {
   applyItemMerge,
   applyNoteStock,
   avgCostOf,
+  canSeeItemRate,
   collapseEditHistory,
   computeLaborCost,
   editBatchStock,
@@ -714,7 +715,7 @@ function ItemForm({ accent, name, canEnterPrice, onAdd, onClose }) {
   );
 }
 
-function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
+function EditItemForm({ accent, item, canViewCosting, canEnterPrice, onSave, onClose }) {
   const [nm, setNm] = useState(item.name);
   const [category, setCategory] = useState(item.category);
   const [unit, setUnit] = useState(item.unit);
@@ -731,7 +732,9 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
   const [newLotQty, setNewLotQty] = useState("");
   const [newLotPrice, setNewLotPrice] = useState("");
 
-  const showLots = canViewCosting && category === "Raw material";
+  const canSeeItemPrices = !!(canEnterPrice || canViewCosting);
+  const showLots = canSeeItemPrices && category === "Raw material";
+  const showItemPrice = !showLots && (category === "Finished good" ? canViewCosting : canSeeItemPrices);
 
   const addLot = () => {
     if (!newLotQty || !newLotPrice) return;
@@ -795,8 +798,8 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
         <input placeholder="Alternate unit (optional)" value={altUnit} onChange={(e) => setAltUnit(e.target.value)} className={inputCls} />
         <input placeholder="1 alternate = this many base units" type="number" value={altFactor} onChange={(e) => setAltFactor(e.target.value)} className={inputCls} />
 
-        {!showLots && canViewCosting && (
-          <div className="col-span-2"><input placeholder="Cost per unit (₹)" type="number" value={costPerUnit} onChange={(e) => setCostPerUnit(e.target.value)} className={inputCls} /></div>
+        {showItemPrice && (
+          <div className="col-span-2"><input placeholder={category === "Finished good" ? "Cost per unit (₹)" : "Price per unit (₹)"} type="number" value={costPerUnit} onChange={(e) => setCostPerUnit(e.target.value)} className={inputCls} /></div>
         )}
 
         {category === "Packaging" && (
@@ -865,7 +868,7 @@ function EditItemForm({ accent, item, canViewCosting, onSave, onClose }) {
   );
 }
 
-function MovementRow({ h, showItem, canViewCosting, unit }) {
+function MovementRow({ h, showItem, canSeeItemPrices, unit }) {
   const u = unit || h.unit || "";
   const inbound = h.type === "in" || (h.type === "reversal" && h.direction !== "out");
   const outbound = h.type === "out" || (h.type === "reversal" && h.direction === "out");
@@ -886,7 +889,7 @@ function MovementRow({ h, showItem, canViewCosting, unit }) {
         <div className="text-xs text-zinc-600 truncate">
           {showItem && <span className="text-zinc-800 font-medium">{showItem} · </span>}
           {h.note || h.type}
-          {canViewCosting && h.priceNote ? ` · ${h.priceNote}` : ""}
+          {canSeeItemPrices && h.priceNote ? ` · ${h.priceNote}` : ""}
           {h.negative ? " · negative" : ""}
         </div>
         <div className="text-[10px] text-zinc-400 flex items-center gap-1">
@@ -1069,20 +1072,20 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
             {item.category === "Packaging" && item.capacityKg > 0 && (
               <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full shrink-0" style={{ background: "#59A24918", color: LIGHT_GREEN }}>{item.capacityKg}kg/unit</span>
             )}
-            {canViewCosting && !isFinishedGood && avg > 0 && (
+            {canEnterPrice && !isFinishedGood && avg > 0 && (
               <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full shrink-0" style={{ background: "#15583014", color: DARK_GREEN }}>
                 ₹{avg.toFixed(2)}/{item.unit}{isRawWithLots ? ` · ${activeLotCount} lot${activeLotCount !== 1 ? "s" : ""}` : ""}
               </span>
             )}
           </div>
-          {canViewCosting && isFinishedGood && (fgCost || fgSell) && (
+          {isFinishedGood && ((canViewCosting && fgCost) || (canEnterPrice && fgSell)) && (
             <div className="mt-1 flex flex-wrap gap-1">
-              {fgCost && (
+              {canViewCosting && fgCost && (
                 <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full" style={{ background: "#15583014", color: DARK_GREEN }}>
                   Cost ₹{fgCost.costPerUnit.toFixed(2)}/{item.unit}
                 </span>
               )}
-              {fgSell && (
+              {canEnterPrice && fgSell && (
                 <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full" style={{ background: "#3E8E8618", color: "#3E8E86" }}>
                   Sold ₹{fgSell.pricePerUnit.toFixed(2)}/{item.unit}
                 </span>
@@ -1118,11 +1121,11 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
             </div>
           )}
 
-          {canViewCosting && isFinishedGood && (fgCost || fgSell || (Number(item.costPerUnit) > 0)) && (
+          {isFinishedGood && ((canViewCosting && (fgCost || (Number(item.costPerUnit) > 0))) || (canEnterPrice && fgSell)) && (
             <div className="mt-3 rounded-lg px-3 py-2" style={{ background: "#F7F8F7" }}>
               <div className="text-[10px] uppercase tracking-wide text-zinc-400 mb-1.5">Pricing</div>
               <div className="space-y-1 text-xs text-zinc-600">
-                {fgCost && (
+                {canViewCosting && fgCost && (
                   <div className="flex justify-between items-baseline gap-2">
                     <span className="min-w-0">
                       {fgCost.source === "batch"
@@ -1132,7 +1135,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
                     <span className="mono-font shrink-0">₹{fgCost.costPerUnit.toFixed(2)}/{item.unit}</span>
                   </div>
                 )}
-                {fgSell && (
+                {canEnterPrice && fgSell && (
                   <div className="flex justify-between items-baseline gap-2">
                     <span className="min-w-0">
                       Last selling price{fgSell.customerName ? ` · ${fgSell.customerName}` : ""}{fgSell.date ? ` · ${fgSell.date}` : ""}
@@ -1140,7 +1143,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
                     <span className="mono-font shrink-0">₹{fgSell.pricePerUnit.toFixed(2)}/{item.unit}</span>
                   </div>
                 )}
-                {Number(item.costPerUnit) > 0 && fgCost?.source === "batch" && (
+                {canViewCosting && Number(item.costPerUnit) > 0 && fgCost?.source === "batch" && (
                   <div className="flex justify-between items-baseline gap-2 text-zinc-500">
                     <span className="min-w-0">Manual cost on file</span>
                     <span className="mono-font shrink-0">₹{Number(item.costPerUnit).toFixed(2)}/{item.unit}</span>
@@ -1150,7 +1153,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
             </div>
           )}
 
-          {canViewCosting && isRawWithLots && (() => {
+          {canEnterPrice && isRawWithLots && (() => {
             const usedUpCount = lotBreakdown.filter((l) => l.qty <= 0).length;
             const visibleLots = showAllLots ? lotBreakdown : lotBreakdown.filter((l) => l.qty > 0);
             return (
@@ -1288,7 +1291,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
               {activeAction === "in" && !canEnterPrice && item.category === "Raw material" && (
                 <p className="text-[10px] text-zinc-500">
                   {latestPurchasePrice(item)
-                    ? `Recorded as a new lot at the last purchase rate, ₹${latestPurchasePrice(item)}/${item.unit}.`
+                    ? "Recorded as a new lot at the last purchase rate."
                     : "No purchase price on file. Someone with price access needs to stock this in."}
                 </p>
               )}
@@ -1316,7 +1319,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
 
           <button
             onClick={() => {
-              openPrintable(buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, canViewCosting));
+              openPrintable(buildItemReportHTML(item, lotBreakdown, itemBatches, brandLabel, { canEnterPrice, canViewCosting }));
             }}
             className="mt-3 flex items-center gap-1.5 text-xs text-zinc-500"
           >
@@ -1364,6 +1367,7 @@ function ItemCard({ item, accent, name, isBoss, canViewCosting, canEnterPrice, b
               accent={accent}
               item={item}
               canViewCosting={canViewCosting}
+              canEnterPrice={canEnterPrice}
               onClose={() => setEditing(false)}
               onSave={(updated) => onUpdate(updated)}
             />
@@ -3944,7 +3948,7 @@ function CombinedDashboard({ brandsData, sharedItems, canViewCosting }) {
 // section instead of appearing redundantly under each one. Read-only —
 // editing/stock-in/out stays in each division's own Items tab, which
 // already knows which brand's data to update.
-function StockListView({ brandsData, sharedItems, canViewCosting }) {
+function StockListView({ brandsData, sharedItems, canViewCosting, canEnterPrice }) {
   const [filter, setFilter] = useState("All");
 
   const matches = (item) => {
@@ -3981,7 +3985,7 @@ function StockListView({ brandsData, sharedItems, canViewCosting }) {
         </div>
         <button
           onClick={() => {
-            openPrintable(buildStockListReportHTML(sections.map((s) => ({ label: s.label, items: s.rows })), filter, canViewCosting));
+            openPrintable(buildStockListReportHTML(sections.map((s) => ({ label: s.label, items: s.rows })), filter, { canEnterPrice, canViewCosting }));
           }}
           className="flex items-center gap-1 text-[11px] text-zinc-500 shrink-0"
         >
@@ -4008,7 +4012,7 @@ function StockListView({ brandsData, sharedItems, canViewCosting }) {
               {s.rows.map((item, i) => {
                 const low = item.qty <= item.threshold;
                 const pct = item.threshold > 0 ? Math.min(100, (item.qty / (item.threshold * 2)) * 100) : 100;
-                const avg = canViewCosting ? avgCostOf(item) : 0;
+                const avg = canSeeItemRate(item, { canEnterPrice, canViewCosting }) ? avgCostOf(item) : 0;
                 return (
                   <div
                     key={item.id}
@@ -4020,7 +4024,7 @@ function StockListView({ brandsData, sharedItems, canViewCosting }) {
                       <div className="text-sm font-medium text-zinc-900 truncate">{item.name}</div>
                       <div className="text-[11px] text-zinc-500 truncate">
                         {item.category}{item.supplier?.name ? ` · ${item.supplier.name}` : ""}
-                        {canViewCosting && avg > 0 ? ` · ₹${avg.toFixed(2)}/${item.unit}` : ""}
+                        {avg > 0 ? ` · ₹${avg.toFixed(2)}/${item.unit}` : ""}
                       </div>
                     </div>
                     <span className="mono-font text-xs shrink-0" style={{ color: item.qty < 0 || low ? "#D1453B" : "#27292E" }}>
@@ -5391,7 +5395,7 @@ function AuthenticatedApp() {
             <button
               onClick={() => {
                 const filterLabel = filter === "All" ? "All Items" : filter === "Low stock" ? "Low Stock Items" : `${filter} Items`;
-                openPrintable(buildItemsReportHTML(visible, meta.label, filterLabel, canViewCosting));
+                openPrintable(buildItemsReportHTML(visible, meta.label, filterLabel, { canEnterPrice, canViewCosting }));
               }}
               className="flex items-center gap-1 text-[11px] text-zinc-500"
             >
@@ -5425,7 +5429,7 @@ function AuthenticatedApp() {
         ) : tab === "overview" && isBoss ? (
           <CombinedDashboard brandsData={allBrandsData} sharedItems={liveShared} canViewCosting={canViewCosting} />
         ) : tab === "stocklist" && isBoss ? (
-          <StockListView brandsData={allBrandsData} sharedItems={liveShared} canViewCosting={canViewCosting} />
+          <StockListView brandsData={allBrandsData} sharedItems={liveShared} canViewCosting={canViewCosting} canEnterPrice={canEnterPrice} />
         ) : tab === "items" ? (
           <>
             {showMerge && (
@@ -5804,7 +5808,7 @@ function AuthenticatedApp() {
               <div>
                 {allHistory.map((h) => (
                   <div key={h.id + h.itemName}>
-                    <MovementRow h={h} showItem={h.itemName} canViewCosting={canViewCosting} />
+                    <MovementRow h={h} showItem={h.itemName} canSeeItemPrices={canEnterPrice} />
                   </div>
                 ))}
               </div>

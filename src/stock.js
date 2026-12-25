@@ -20,6 +20,27 @@ export function normName(s) {
   return (s || "").trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+// Item purchase/stock rates are visible to anyone who can enter prices.
+// Manufacturing costing, profit, and finished-good production cost stay
+// behind canViewCosting. A boolean is treated as the old "full costing" flag
+// so existing print callers keep working.
+export function priceVisibility(sessionOrFlag) {
+  if (sessionOrFlag && typeof sessionOrFlag === "object") {
+    const canViewCosting = !!sessionOrFlag.canViewCosting;
+    const canEnterPrice = canViewCosting || !!sessionOrFlag.canEnterPrice || !!sessionOrFlag.canSeeItemPrices;
+    return { canViewCosting, canEnterPrice, canSeeItemPrices: canEnterPrice };
+  }
+  const on = !!sessionOrFlag;
+  return { canViewCosting: on, canEnterPrice: on, canSeeItemPrices: on };
+}
+
+export function canSeeItemRate(item, sessionOrFlag) {
+  const vis = priceVisibility(sessionOrFlag);
+  if (!item) return false;
+  if (item.category === "Finished good") return vis.canViewCosting;
+  return vis.canSeeItemPrices;
+}
+
 export function avgCostOf(item) {
   if (item.lots && item.lots.length > 0) {
     const totalQty = item.lots.reduce((s, l) => s + l.qty, 0);
@@ -253,9 +274,9 @@ export function stockIn(item, qty, enteredPrice, opts = {}) {
 
   const added = addStockInLot(item, qty, price, opts);
   if (added.rejected) return { ok: false, reason: "price" };
-  const priceNote = opts.canViewCosting
-    ? `₹${price}/${item.unit} (${fromLastRate ? "last purchase rate" : "new lot"})`
-    : null;
+  // Persist the purchase rate on the movement. Display is gated separately
+  // so price-entry users can see item rates without manufacturing costing.
+  const priceNote = `₹${price}/${item.unit} (${fromLastRate ? "last purchase rate" : "new lot"})`;
   return {
     ok: true,
     price,
@@ -278,7 +299,7 @@ export function stockIn(item, qty, enteredPrice, opts = {}) {
 
 export function stockOut(item, qty, opts = {}) {
   const consumed = consumeMaterial(item, qty);
-  const priceNote = opts.canViewCosting && consumed.unitCostUsed
+  const priceNote = consumed.unitCostUsed
     ? `₹${consumed.unitCostUsed.toFixed(2)}/${item.unit} (FIFO)`
     : null;
   return stampItem(item, {
